@@ -1,0 +1,18 @@
+{
+  "name": "timber-bridge-gale-run",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "export:zip": "npm run build && node scripts/make-zip.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "fflate": "^0.8.2",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

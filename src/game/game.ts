@@ -1,0 +1,1134 @@
+import { Foley } from "./audio";
+import { bridgeHasContinuousDeck, nearestPointOnSegment, stepBridge, type BridgeBounds, type Cargo } from "./physics";
+import type {
+  CartKind,
+  GameMode,
+  Joint,
+  MaterialKind,
+  Member,
+  Particle,
+  PersistentData,
+  Point,
+  Rect,
+  Screen,
+  Sector,
+  ToolKind,
+} from "./model";
+import { SaveStore } from "./persistence";
+import { GUSSET_COST, MATERIALS, PIN_COST, SECTORS, UPGRADE_COSTS } from "./sectors";
+
+interface GamePlatformPort {
+  readonly adsAvailable: boolean;
+  gameplay(active: boolean): void;
+  happyTime(): void;
+  requestMidgame(game: CartGame): void;
+  requestRewarded(game: CartGame, reward: () => void): void;
+}
+
+interface ScorePort {
+  submit(score: number): Promise<boolean>;
+}
+
+interface UndoEntry {
+  members: number[];
+  joints: number[];
+  gussets?: number[];
+  replacedMembers?: Member[];
+  snapshot?: { joints: Joint[]; members: Member[]; spend: number };
+}
+
+export interface HitButton {
+  id: string;
+  rect: Rect;
+}
+
+export class CartGame {
+  readonly store: SaveStore;
+  readonly foley: Foley;
+  readonly data: PersistentData;
+  readonly platform: GamePlatformPort;
+  screen: Screen = "title";
+  mode: GameMode = "draft";
+  tool: ToolKind = "deck";
+  sectorIndex = 0;
+  gauntletWave = 1;
+  gauntletRun = false;
+  stageHeight = 650;
+  bridgeY = 360;
+  leftBank = 250;
+  rightBank = 750;
+  groundY = 510;
+  cameraZoom = 1;
+  targetZoom = 1;
+  cameraX = 0;
+  cameraY = 0;
+  panMode = false;
+  pointerDown = false;
+  hoverEnabled = true;
+  joints: Joint[] = [];
+  members: Member[] = [];
+  particles: Particle[] = [];
+  cargo?: Cargo;
+  buttons: HitButton[] = [];
+  dragStart?: Point;
+  pointer?: Point;
+  screenPointer?: Point;
+  panStart?: Point;
+  panOrigin?: Point;
+  spend = 0;
+  elapsed = 0;
+  screenShake = 0;
+  hitstop = 0;
+  resultSuccess = false;
+  message = "";
+  messageTime = 0;
+  soundOn = true;
+  private nextJointId = 1;
+  private nextMemberId = 1;
+  private undoEntries: UndoEntry[] = [];
+  private redoEntries: UndoEntry[] = [];
+  private adPaused = false;
+  private visibilityPaused = false;
+  private visibilityWasTesting = false;
+  private savedTestState = false;
+  private shopFromResult = false;
+  private physicsAccumulator = 0;
+  campaignWorld = 0;
+  selectedLevelIndex = 0;
+  selectedJointId?: number;
+  failureReason = "The bridge could not carry the vehicle.";
+
+  constructor(store: SaveStore, foley: Foley, platform: GamePlatformPort, scores?: ScorePort) {
+    this.store = store;
+    this.data = store.data;
+    this.foley = foley;
+    this.platform = platform;
+    this.scores = scores;
+    this.soundOn = !this.data.muted;
+    this.setSector(0);
+  }
+
+  private readonly scores?: ScorePort;
+
+  get shopBackLabel(): string {
+    return this.shopFromResult ? "BACK TO RESULTS" : "RETURN TO DRAFT";
+  }
+
+  get sector(): Sector {
+    if (!this.gauntletRun) return SECTORS[this.sectorIndex] ?? SECTORS[0];
+    const base = SECTORS[7];
+    return {
+      ...base,
+      name: "Endless Canyon Gauntlet",
+      subtitle: `Wave ${this.gauntletWave} — the ram keeps getting heavier.`,
+      budget: Math.round(1120 + this.gauntletWave * 90),
+      par: Math.round(760 + this.gauntletWave * 55),
+      span: Math.min(445, 390 + Math.floor(this.gauntletWave / 3) * 8),
+      load: 1.75 + this.gauntletWave * 0.11,
+      reward: 0,
+    };
+  }
+
+  get bounds(): BridgeBounds {
+    return { left: this.leftBank, right: this.rightBank, groundY: this.groundY };
+  }
+
+  get riskBudget(): number {
+    return this.sector.budget * (this.data.riskEnabled && !this.gauntletRun ? 0.85 : 1);
+  }
+
+  get isRunning(): boolean {
+    return this.screen === "builder" && this.mode === "test" && !this.adPaused && !this.visibilityPaused && !this.cargo?.stopped;
+  }
+
+  setStage(height: number): void {
+    const oldY = this.bridgeY;
+    this.stageHeight = Math.max(420, height);
+    this.bridgeY = Math.min(Math.max(this.stageHeight * 0.57, 255), this.stageHeight - 190);
+    this.groundY = this.bridgeY + 155;
+    const shift = this.bridgeY - oldY;
+    if (shift && this.joints.length) {
+      for (const joint of this.joints) joint.y += shift;
+      if (this.cargo) this.cargo.y += shift;
+    }
+  }
+
+  setSector(index: number, clear = true): void {
+    this.sectorIndex = Math.max(0, Math.min(SECTORS.length - 1, index));
+    const span = this.sector.span;
+    this.leftBank = (1000 - span) / 2;
+    this.rightBank = 1000 - this.leftBank;
+    if (clear) this.clearBridge(false);
+  }
+
+  startCampaign(): void {
+    this.screen = "levels";
+    this.mode = "draft";
+    this.ensureSelectedLevelForWorld();
+    this.platform.gameplay(false);
+  }
+
+  selectSector(index: number): void {
+    if (index < 0 || index > this.data.campaignUnlocked || index >= SECTORS.length) return;
+    this.gauntletRun = false;
+    this.sectorIndex = index;
+    this.screen = "builder";
+    this.mode = "draft";
+    this.setSector(index);
+    this.platform.gameplay(true);
+    this.notify(`SECTOR ${this.sectorIndex + 1} / ${SECTORS.length}`);
+  }
+
+  startGauntlet(): void {
+    if (!this.data.gauntletUnlocked) return;
+    this.gauntletRun = true;
+    this.gauntletWave = 1;
+    this.leftBank = (1000 - this.sector.span) / 2;
+    this.rightBank = 1000 - this.leftBank;
+    this.clearBridge(false);
+    this.screen = "gauntlet";
+    this.screen = "builder";
+    this.platform.gameplay(true);
+    this.notify("GAUNTLET OPEN");
+  }
+
+  goTitle(): void {
+    this.screen = "title";
+    this.platform.gameplay(false);
+    this.mode = "draft";
+    this.cargo = undefined;
+  }
+
+  chooseTool(tool: ToolKind): void {
+    if (this.mode !== "draft") return;
+    this.tool = tool;
+    this.foley.play("clack");
+  }
+
+  beginDrag(point: Point): void {
+    if (this.screen !== "builder" || this.mode !== "draft") return;
+    if (this.tool === "delete") {
+      this.deleteMember(point);
+      return;
+    }
+    if (this.tool === "pin") {
+      this.placePin(point);
+      return;
+    }
+    if (this.tool === "gusset") {
+      this.placeGusset(point);
+      return;
+    }
+    const selected = this.nearestJoint(point, 14);
+    this.selectedJointId = selected?.id;
+    this.dragStart = this.snapPoint(point);
+    this.pointer = point;
+  }
+
+  movePointer(worldPoint: Point, screenPoint = worldPoint): void {
+    this.pointer = worldPoint;
+    this.screenPointer = screenPoint;
+  }
+
+  screenToWorld(point: Point): Point {
+    return {
+      x: (point.x - 500 - this.cameraX) / this.cameraZoom + 500,
+      y: (point.y - this.bridgeY - this.cameraY) / this.cameraZoom + this.bridgeY,
+    };
+  }
+
+  beginPan(point: Point): void {
+    this.panStart = point;
+    this.panOrigin = { x: this.cameraX, y: this.cameraY };
+  }
+
+  movePan(point: Point): void {
+    if (!this.panStart || !this.panOrigin) return;
+    this.cameraX = Math.max(-260, Math.min(260, this.panOrigin.x + point.x - this.panStart.x));
+    this.cameraY = Math.max(-180, Math.min(180, this.panOrigin.y + point.y - this.panStart.y));
+  }
+
+  endPan(): void {
+    this.panStart = undefined;
+    this.panOrigin = undefined;
+  }
+
+  zoomBy(factor: number): void {
+    this.targetZoom = Math.max(0.72, Math.min(1.65, this.targetZoom * factor));
+    this.foley.play("tap");
+  }
+
+  resetCamera(): void {
+    this.targetZoom = 1;
+    this.cameraX = 0;
+    this.cameraY = 0;
+  }
+
+  endDrag(point: Point): void {
+    if (!this.dragStart || this.mode !== "draft") return;
+    const start = this.dragStart;
+    this.dragStart = undefined;
+    this.pointer = undefined;
+    this.placeMember(start, point);
+  }
+
+  addButton(id: string, rect: Rect): void {
+    this.buttons.push({ id, rect });
+  }
+
+  beginFrame(): void {
+    this.buttons.length = 0;
+  }
+
+  hitButton(point: Point): string | undefined {
+    return [...this.buttons].reverse().find(({ rect }) =>
+      point.x >= rect.x && point.x <= rect.x + rect.width &&
+      point.y >= rect.y && point.y <= rect.y + rect.height,
+    )?.id;
+  }
+
+  activate(id: string): void {
+    if (id.startsWith("tool:")) {
+      this.chooseTool(id.slice(5) as ToolKind);
+      return;
+    }
+    if (id.startsWith("world:")) {
+      const index = Number(id.slice(6));
+      if (Number.isInteger(index) && index >= 0 && index < 5) {
+        this.campaignWorld = index;
+        this.ensureSelectedLevelForWorld();
+      }
+      return;
+    }
+    this.foley.play("clack");
+    if (id.startsWith("level:")) {
+      const index = Number(id.slice(6));
+      if (Number.isInteger(index) && index >= 0 && index < SECTORS.length) {
+        this.selectedLevelIndex = index;
+      }
+      return;
+    }
+    switch (id) {
+      case "campaign": this.startCampaign(); break;
+      case "play-selected":
+        this.selectSector(this.selectedLevelIndex);
+        break;
+      case "pan": this.panMode = !this.panMode; this.foley.play("tap"); break;
+      case "zoom-in": this.zoomBy(1.15); break;
+      case "zoom-out": this.zoomBy(1 / 1.15); break;
+      case "zoom-reset": this.resetCamera(); break;
+      case "zoom-cycle":
+        this.targetZoom = this.targetZoom >= 1.55 ? 0.72 : Math.min(1.65, Math.round(this.targetZoom * 1.15 * 100) / 100);
+        this.foley.play("tap");
+        break;
+      case "gauntlet": this.startGauntlet(); break;
+      case "title": this.goTitle(); break;
+      case "draft": this.setDraft(); break;
+      case "test": this.startTest(); break;
+      case "undo": this.undo(); break;
+      case "redo": this.redo(); break;
+      case "clear": this.clearBridge(); break;
+      case "reset": this.resetTrial(); break;
+      case "patch": this.useRepair(); break;
+      case "risk":
+        this.data.riskEnabled = !this.data.riskEnabled;
+        this.store.save();
+        this.notify(this.data.riskEnabled ? "RISK DEAL ACCEPTED: 15% LESS BUDGET, 50% MORE SCRAP" : "RISK DEAL DECLINED");
+        break;
+      case "mute":
+        this.soundOn = !this.soundOn;
+        this.data.muted = !this.soundOn;
+        this.foley.setMuted(!this.soundOn);
+        this.store.save();
+        break;
+      case "settings":
+        this.soundOn = !this.soundOn;
+        this.data.muted = !this.soundOn;
+        this.foley.setMuted(!this.soundOn);
+        this.store.save();
+        break;
+      case "retry":
+        this.screen = "builder";
+        this.setDraft();
+        this.resetTrial();
+        break;
+      case "continue":
+        this.continueCampaign();
+        break;
+      case "shop":
+        this.shopFromResult = this.screen === "result";
+        this.screen = "shop";
+        break;
+      case "shop:back":
+        this.screen = this.shopFromResult ? "result" : "builder";
+        this.shopFromResult = false;
+        break;
+      case "shop:economy": this.buyUpgrade("economy", UPGRADE_COSTS.economy); break;
+      case "shop:cable": this.buyUpgrade("cable", UPGRADE_COSTS.cable); break;
+      case "shop:stress": this.buyUpgrade("stress", UPGRADE_COSTS.stress); break;
+      case "shop:repair":
+        if (this.data.scrap >= UPGRADE_COSTS.repair) {
+          this.data.scrap -= UPGRADE_COSTS.repair;
+          this.data.repairs += 1;
+          this.store.save();
+          this.notify("ONE REPAIR BEAT ADDED TO THE KIT");
+        } else this.notify("NOT ENOUGH SCRAP");
+        break;
+      case "rewarded": this.platform.requestRewarded(this, () => {
+        this.data.scrap += 35;
+        this.store.save();
+        this.notify("SUPPLY DROP: 35 WORKSHOP SCRAP");
+      }); break;
+      case "midgame": this.platform.requestMidgame(this); break;
+    }
+  }
+
+  update(dt: number): void {
+    const safeDt = Math.min(dt, 0.04);
+    this.elapsed += safeDt;
+    if (this.messageTime > 0) this.messageTime -= safeDt;
+    if (this.hitstop > 0) this.hitstop = Math.max(0, this.hitstop - safeDt);
+    this.screenShake = Math.max(0, this.screenShake - safeDt * 32);
+    this.updateParticles(safeDt);
+    this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, safeDt * 9);
+    if (!this.isRunning || !this.cargo || this.hitstop > 0) return;
+    this.physicsAccumulator = Math.min(0.1, this.physicsAccumulator + safeDt);
+    const fixedStep = 1 / 120;
+    while (this.physicsAccumulator >= fixedStep && this.isRunning && this.cargo) {
+      const wasStopped = this.cargo.stopped;
+      const result = stepBridge(
+        this.joints,
+        this.members,
+        this.cargo,
+        this.sector,
+        this.bounds,
+        fixedStep,
+        this.strengthBonus,
+        this.data.upgrades.includes("cable") ? 42 : 0,
+      );
+      for (const member of result.snapped) {
+        this.foley.play("snap");
+        this.screenShake = Math.max(this.screenShake, 9);
+        this.hitstop = 0.065;
+        const a = this.joints.find((joint) => joint.id === member.a);
+        const b = this.joints.find((joint) => joint.id === member.b);
+        if (a && b) this.burst({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, "#c98748", 12);
+        this.failureReason = "A structural member reached critical stress and snapped.";
+      }
+      for (const joint of result.fractured) {
+        this.foley.play("snap");
+        this.screenShake = Math.max(this.screenShake, 13);
+        this.hitstop = 0.08;
+        this.burst(joint, "#ded0a5", 16);
+        this.failureReason = "A reinforced joint fractured under concentrated load.";
+      }
+      if (result.fell) {
+        if (this.failureReason === "The bridge could not carry the vehicle.") {
+          this.failureReason = "The vehicle lost the deck and fell from the span.";
+        }
+        this.finishRun(false);
+      }
+      if (result.finished) this.finishRun(true);
+      if (!wasStopped && this.cargo.stopped) this.platform.gameplay(false);
+      this.physicsAccumulator -= fixedStep;
+    }
+  }
+
+  pauseForAd(paused: boolean, resumeTest = false): void {
+    if (paused) {
+      if (!this.adPaused) this.savedTestState = this.mode === "test";
+      this.adPaused = true;
+      this.foley.duck(true);
+      if (this.savedTestState) this.mode = "draft";
+      this.platform.gameplay(false);
+      return;
+    }
+    this.adPaused = false;
+    this.foley.duck(false);
+    if (resumeTest && this.savedTestState) {
+      this.mode = "test";
+      this.platform.gameplay(true);
+    }
+    this.savedTestState = false;
+  }
+
+  pauseForVisibility(paused: boolean): void {
+    if (paused) {
+      if (!this.visibilityPaused) this.visibilityWasTesting = this.mode === "test";
+      this.visibilityPaused = true;
+      this.foley.duck(true);
+      this.platform.gameplay(false);
+      return;
+    }
+    this.visibilityPaused = false;
+    this.foley.duck(this.adPaused);
+    if (!this.adPaused && this.visibilityWasTesting) {
+      this.mode = "test";
+      this.platform.gameplay(true);
+    }
+    this.visibilityWasTesting = false;
+  }
+
+  get stressBonus(): number {
+    return this.data.upgrades.includes("stress") ? 34 : 0;
+  }
+
+  get strengthBonus(): number {
+    return this.stressBonus;
+  }
+
+  get currentMedal(): number {
+    if (this.spend <= this.sector.par * 0.68) return 3;
+    if (this.spend <= this.sector.par * 0.85) return 2;
+    if (this.spend <= this.riskBudget) return 1;
+    return 0;
+  }
+
+  get cumulativeSavings(): number {
+    return this.data.cumulativeSavings;
+  }
+
+  get bestCost(): number | undefined {
+    return this.data.bestCosts[`sector-${this.sectorIndex}`];
+  }
+
+  get bestMedal(): number {
+    return this.data.medals[`sector-${this.sectorIndex}`] ?? 0;
+  }
+
+  get cargoLabel(): string {
+    return ({ cart: "STANDARD CART", keg: "POWDER KEG", ram: "SIEGE RAM", scout: "CAGED SCOUT" })[this.sector.cart];
+  }
+
+  get canAfford(): boolean {
+    return this.spend <= this.riskBudget;
+  }
+
+  get adsAvailable(): boolean {
+    return this.platform.adsAvailable;
+  }
+
+  get cartType(): CartKind {
+    return this.sector.cart;
+  }
+
+  ensureSelectedLevelForWorld(): void {
+    const worldNames = ["Green Valley", "Rugged Canyons", "Industrial Frontier", "Mountain Storms", "Grand Engineering"] as const;
+    const selectedWorld = worldNames[this.campaignWorld];
+    const first = SECTORS.findIndex((sector) => sector.world === selectedWorld);
+    if (first >= 0) this.selectedLevelIndex = first;
+  }
+
+  get materialDetails(): string {
+    if (this.tool === "pin") return `ANCHOR PIN  ·  ${PIN_COST} SCRAP`;
+    if (this.tool === "gusset") return `GUSSET PLATE  ·  ${GUSSET_COST} SCRAP`;
+    if (this.tool === "delete") return "DELETE MEMBER  ·  TAP A MEMBER TO REFUND";
+    const material = MATERIALS[this.tool];
+    return `${material.label.toUpperCase()}  ·  ${material.costPer100}/100  ·  ${material.weightPerUnit.toFixed(2)} WT/UNIT  ·  T${material.tensionLimit} / C${material.compressionLimit}`;
+  }
+
+  private get upgradedStruts(): boolean {
+    return this.data.upgrades.includes("economy");
+  }
+
+  private get effectiveBudget(): number {
+    return this.riskBudget;
+  }
+
+  private notify(text: string): void {
+    this.message = text;
+    this.messageTime = 2.4;
+  }
+
+  private resetIds(): void {
+    this.nextJointId = 1;
+    this.nextMemberId = 1;
+  }
+
+  private clearBridge(notify = true): void {
+    this.mode = "draft";
+    this.dragStart = undefined;
+    this.pointer = undefined;
+    this.cargo = undefined;
+    this.joints = [];
+    this.members = [];
+    this.undoEntries = [];
+    this.redoEntries = [];
+    this.selectedJointId = undefined;
+    this.failureReason = "The bridge could not carry the vehicle.";
+    this.particles = [];
+    this.spend = 0;
+    this.resetIds();
+    const anchorY = this.sector.anchorY;
+    const pattern = [-18, 8, 32, -28, 18];
+    const derivedLeft = pattern[this.sectorIndex % pattern.length]! + (this.sector.world === "Mountain Storms" ? -12 : 0);
+    const derivedRight = pattern[(this.sectorIndex * 2 + 3) % pattern.length]! + (this.sector.world === "Grand Engineering" ? 8 : 0);
+    const leftAnchorY = this.bridgeY + (anchorY?.[0] ?? derivedLeft);
+    const rightAnchorY = this.bridgeY + (anchorY?.[1] ?? derivedRight);
+    this.joints.push(
+      { id: this.nextJointId++, x: this.leftBank, y: leftAnchorY, fixed: true, vx: 0, vy: 0, fracture: 0, paid: 0, gusset: false },
+      { id: this.nextJointId++, x: this.rightBank, y: rightAnchorY, fixed: true, vx: 0, vy: 0, fracture: 0, paid: 0, gusset: false },
+    );
+    for (const fraction of this.sector.piers ?? []) {
+      this.joints.push({
+        id: this.nextJointId++,
+        x: this.leftBank + (this.rightBank - this.leftBank) * fraction,
+        y: this.bridgeY + 50,
+        fixed: true,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      });
+    }
+    for (const pin of this.sector.allowedPins ?? []) {
+      this.joints.push({
+        id: this.nextJointId++,
+        x: pin.x,
+        y: this.bridgeY + pin.y,
+        fixed: true,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      });
+    }
+    this.resetCamera();
+    if (notify) this.notify("DRAFT CLEARED — ALL TIMBER REFUNDED");
+  }
+
+  snapPoint(point: Point): Point {
+    const joint = this.nearestJoint(point, 18);
+    if (joint) return { x: joint.x, y: joint.y };
+    const x = Math.round(point.x / 20) * 20;
+    const y = Math.round(point.y / 20) * 20;
+    return { x, y };
+  }
+
+  private nearestJoint(point: Point, distance = 19): Joint | undefined {
+    return this.joints
+      .filter((joint) => Math.hypot(joint.x - point.x, joint.y - point.y) <= distance)
+      .sort((a, b) => Math.hypot(a.x - point.x, a.y - point.y) - Math.hypot(b.x - point.x, b.y - point.y))[0];
+  }
+
+  private findOrAddJoint(
+    point: Point,
+    created: number[],
+    createdMembers: Member[],
+    replacedMembers: Member[],
+  ): Joint {
+    const joint = this.nearestJoint(point);
+    if (joint) return joint;
+    let nearest: { member: Member; point: Point; distance: number; t: number } | undefined;
+    for (const member of this.members) {
+      const a = this.joints.find((item) => item.id === member.a);
+      const b = this.joints.find((item) => item.id === member.b);
+      if (!a || !b || member.snapped) continue;
+      const projection = nearestPointOnSegment(point, a, b);
+      if (projection.t < 0.08 || projection.t > 0.92 || projection.distance > 10) continue;
+      if (!nearest || projection.distance < nearest.distance) {
+        nearest = { member, ...projection };
+      }
+    }
+    if (nearest) {
+      const splitJoint: Joint = {
+        id: this.nextJointId++,
+        ...nearest.point,
+        fixed: false,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      };
+      const original = nearest.member;
+      const pieces = [
+        {
+          ...original,
+          id: this.nextMemberId++,
+          b: splitJoint.id,
+          rest: original.rest * nearest.t,
+          cost: Math.floor(original.cost * nearest.t),
+          weight: original.weight * nearest.t,
+          stress: 0,
+          damage: 0,
+          snapped: false,
+        },
+        {
+          ...original,
+          id: this.nextMemberId++,
+          a: splitJoint.id,
+          rest: original.rest * (1 - nearest.t),
+          cost: original.cost - Math.floor(original.cost * nearest.t),
+          weight: original.weight * (1 - nearest.t),
+          stress: 0,
+          damage: 0,
+          snapped: false,
+        },
+      ];
+      this.members = this.members.filter((item) => item.id !== original.id);
+      if (!createdMembers.some((item) => item.id === original.id) &&
+          !replacedMembers.some((item) => item.id === original.id)) {
+        replacedMembers.push(original);
+      }
+      this.members.push(...pieces);
+      createdMembers.push(...pieces);
+      created.push(splitJoint.id);
+      this.joints.push(splitJoint);
+      return splitJoint;
+    }
+    const newJoint: Joint = {
+      id: this.nextJointId++,
+      ...this.snapPoint(point),
+      fixed: false,
+      vx: 0,
+      vy: 0,
+      fracture: 0,
+      paid: 0,
+      gusset: false,
+    };
+    this.joints.push(newJoint);
+    created.push(newJoint.id);
+    return newJoint;
+  }
+
+  private costRate(kind: MaterialKind): number {
+    const standard = MATERIALS[kind].costPer100 / 100;
+    if (kind === "strut" && this.upgradedStruts) return standard * 0.72;
+    return standard;
+  }
+
+  private placeMember(from: Point, to: Point): void {
+    if (Math.hypot(to.x - from.x, to.y - from.y) < 24) return;
+    if (this.tool === "pin" || this.tool === "gusset" || this.tool === "delete") return;
+    const materialKind = this.tool as MaterialKind;
+    if (this.sector.restrictedMaterials && this.sector.restrictedMaterials.length > 0 &&
+        !this.sector.restrictedMaterials.includes(materialKind)) {
+      this.notify("MATERIAL LOCKED — THIS CONTRACT RESTRICTS AVAILABLE MEMBERS");
+      this.foley.play("tap");
+      return;
+    }
+    const material = MATERIALS[materialKind];
+    const draftLength = Math.hypot(to.x - from.x, to.y - from.y);
+    if (!material.deck && draftLength > material.maxLength) {
+      this.notify(`OVER-LENGTH: ${material.label.toUpperCase()} LIMIT ${material.maxLength}`);
+      this.foley.play("tap");
+      return;
+    }
+    const beforeSnapshot = this.makeSnapshot();
+    const createdJoints: number[] = [];
+    const addedMembers: Member[] = [];
+    const replacedMembers: Member[] = [];
+    const start = this.findOrAddJoint(this.snapPoint(from), createdJoints, addedMembers, replacedMembers);
+    const end = this.findOrAddJoint(this.snapPoint(to), createdJoints, addedMembers, replacedMembers);
+    if (start.id === end.id) {
+      this.rollbackPlacement(createdJoints, addedMembers, replacedMembers);
+      return;
+    }
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const length = Math.hypot(dx, dy);
+    const segmentCount = material.deck ? Math.max(1, Math.ceil(length / 82)) : 1;
+    const points: Joint[] = [start];
+    for (let i = 1; i < segmentCount; i++) {
+      const point = this.snapPoint({ x: start.x + dx * i / segmentCount, y: start.y + dy * i / segmentCount });
+      points.push(this.findOrAddJoint(point, createdJoints, addedMembers, replacedMembers));
+    }
+    points.push(end);
+    const placedMembers: Member[] = [];
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i]!;
+      const b = points[i + 1]!;
+      const segmentLength = Math.hypot(b.x - a.x, b.y - a.y);
+      if (segmentLength < 12) continue;
+      placedMembers.push({
+        id: this.nextMemberId++,
+        a: a.id,
+        b: b.id,
+        kind: materialKind,
+        rest: segmentLength,
+        cost: Math.max(1, Math.ceil(segmentLength * this.costRate(materialKind))),
+        weight: segmentLength * material.weightPerUnit,
+        stress: 0,
+        stressType: "tension",
+        snapped: false,
+        damage: 0,
+      });
+    }
+    addedMembers.push(...placedMembers);
+    const cost = placedMembers.reduce((sum, member) => sum + member.cost, 0);
+    if (this.spend + cost > this.effectiveBudget) {
+      this.rollbackPlacement(createdJoints, addedMembers, replacedMembers);
+      this.notify("BUDGET EXCEEDED — TRY A SHORTER MEMBER");
+      this.foley.play("tap");
+      return;
+    }
+    this.members.push(...placedMembers);
+    this.spend += cost;
+    this.redoEntries = [];
+    this.undoEntries.push({
+      members: addedMembers.map((member) => member.id),
+      joints: createdJoints,
+      replacedMembers,
+      snapshot: beforeSnapshot,
+    });
+    this.foley.play(materialKind === "cable" || materialKind === "twinCable" ? "cable" : "timber");
+    const endPoint = points.at(-1)!;
+    this.burst(endPoint, materialKind === "cable" || materialKind === "twinCable" ? "#d9c893" : "#cfaa70", 3);
+  }
+
+  private rollbackPlacement(joints: number[], members: Member[], replaced: Member[]): void {
+    const memberIds = new Set(members.map((member) => member.id));
+    this.members = this.members.filter((member) => !memberIds.has(member.id));
+    this.members.push(...replaced);
+    this.joints = this.joints.filter((joint) => !joints.includes(joint.id));
+  }
+
+  private deleteMember(point: Point): void {
+    let nearest: { member: Member; distance: number } | undefined;
+    for (const member of this.members) {
+      if (member.snapped) continue;
+      const a = this.joints.find((joint) => joint.id === member.a);
+      const b = this.joints.find((joint) => joint.id === member.b);
+      if (!a || !b) continue;
+      const projection = nearestPointOnSegment(point, a, b);
+      if (!nearest || projection.distance < nearest.distance) {
+        nearest = { member, distance: projection.distance };
+      }
+    }
+    if (!nearest || nearest.distance > 16) {
+      this.notify("NO MEMBER CLOSE ENOUGH TO DELETE");
+      return;
+    }
+    const member = nearest.member;
+    const beforeSnapshot = this.makeSnapshot();
+    const removedJointIds = [member.a, member.b];
+    this.members = this.members.filter((item) => item.id !== member.id);
+    const used = new Set(this.members.flatMap((item) => [item.a, item.b]));
+    this.joints = this.joints.filter((joint) => joint.fixed || used.has(joint.id));
+    this.undoEntries.push({ members: [], joints: removedJointIds, replacedMembers: [member], snapshot: beforeSnapshot });
+    this.redoEntries = [];
+    this.spend = Math.max(0, this.spend - member.cost);
+    this.foley.play("tap");
+    this.notify("MEMBER REMOVED — COST REFUND APPLIED");
+  }
+
+  private placePin(point: Point): void {
+    if (this.sector.allowedPins?.length) {
+      const allowed = this.sector.allowedPins.some((pin) =>
+        Math.hypot(pin.x - point.x, pin.y - point.y) < 28,
+      );
+      if (!allowed) {
+        this.notify("PIN NOT ALLOWED HERE — USE A MARKED MOUNTING POINT");
+        return;
+      }
+    }
+    if (this.joints.some((joint) => joint.fixed && Math.hypot(joint.x - point.x, joint.y - point.y) < 26)) {
+      this.notify("ANCHOR ALREADY SET");
+      return;
+    }
+    if (point.x > this.leftBank - 20 && point.x < this.rightBank + 20) {
+      this.notify("PINS MUST BITE INTO A BANK");
+      return;
+    }
+    const pinCost = PIN_COST;
+    if (this.spend + pinCost > this.effectiveBudget) {
+      this.notify("NOT ENOUGH BUDGET FOR AN ANCHOR PIN");
+      return;
+    }
+    const beforeSnapshot = this.makeSnapshot();
+    const pin: Joint = {
+      id: this.nextJointId++,
+      ...this.snapPoint(point),
+      fixed: true,
+      vx: 0,
+      vy: 0,
+      fracture: 0,
+      paid: pinCost,
+      gusset: false,
+    };
+    this.joints.push(pin);
+    this.spend += pinCost;
+    this.undoEntries.push({ members: [], joints: [pin.id], snapshot: beforeSnapshot });
+    this.redoEntries = [];
+    this.foley.play("stamp");
+    this.burst(pin, "#aaa18c", 5);
+  }
+
+  private placeGusset(point: Point): void {
+    const joint = this.nearestJoint(point, 26);
+    if (!joint) {
+      this.notify("SET A JOINT BEFORE FITTING A GUSSET");
+      return;
+    }
+    if (joint.gusset) {
+      this.notify("THIS JOINT ALREADY HAS A GUSSET");
+      return;
+    }
+    if (this.spend + GUSSET_COST > this.effectiveBudget) {
+      this.notify("NOT ENOUGH BUDGET FOR A GUSSET PLATE");
+      return;
+    }
+    const beforeSnapshot = this.makeSnapshot();
+    joint.gusset = true;
+    joint.paid += GUSSET_COST;
+    this.spend += GUSSET_COST;
+    this.undoEntries.push({ members: [], joints: [], gussets: [joint.id], snapshot: beforeSnapshot });
+    this.redoEntries = [];
+    this.foley.play("stamp");
+    this.burst(joint, "#d4bd7d", 5);
+  }
+
+  private undo(): void {
+    const entry = this.undoEntries.pop();
+    if (!entry) {
+      this.notify("NOTHING TO UNDO");
+      return;
+    }
+    if (entry.snapshot) {
+      const after = this.makeSnapshot();
+      this.restoreSnapshot(entry.snapshot);
+      this.redoEntries.push({
+        members: [],
+        joints: [],
+        snapshot: after,
+      });
+      this.notify("LAST PLACEMENT UNDONE");
+      this.foley.play("tap");
+      return;
+    }
+    this.members = this.members.filter((member) => !entry.members.includes(member.id));
+    this.members.push(...(entry.replacedMembers ?? []));
+    for (const jointId of entry.gussets ?? []) {
+      const joint = this.joints.find((item) => item.id === jointId);
+      if (joint) {
+        joint.gusset = false;
+        joint.paid = Math.max(0, joint.paid - GUSSET_COST);
+      }
+    }
+    const used = new Set(this.members.flatMap((member) => [member.a, member.b]));
+    this.joints = this.joints.filter((joint) => !entry.joints.includes(joint.id) || used.has(joint.id));
+    this.recountSpend();
+    this.notify("LAST PLACEMENT UNDONE — COST REFUNDED");
+    this.foley.play("tap");
+  }
+
+  private redo(): void {
+    const entry = this.redoEntries.pop();
+    if (!entry?.snapshot) {
+      this.notify("NOTHING TO REDO");
+      return;
+    }
+    this.restoreSnapshot(entry.snapshot);
+    this.notify("LAST PLACEMENT RESTORED");
+    this.foley.play("tap");
+  }
+
+  private makeSnapshot(): { joints: Joint[]; members: Member[]; spend: number } {
+    return {
+      joints: this.joints.map((joint) => ({ ...joint })),
+      members: this.members.map((member) => ({ ...member })),
+      spend: this.spend,
+    };
+  }
+
+  private restoreSnapshot(snapshot: { joints: Joint[]; members: Member[]; spend: number }): void {
+    this.joints = snapshot.joints.map((joint) => ({ ...joint }));
+    this.members = snapshot.members.map((member) => ({ ...member }));
+    this.spend = snapshot.spend;
+    this.dragStart = undefined;
+    this.pointer = undefined;
+  }
+
+  private recountSpend(): void {
+    this.spend = this.members.reduce((sum, member) => sum + member.cost, 0) +
+      this.joints.reduce((sum, joint) => sum + joint.paid, 0);
+  }
+
+  private startTest(): void {
+    if (!bridgeHasContinuousDeck(this.members, this.joints, this.bounds)) {
+      this.notify("CONNECT BOTH BANKS WITH A CONTINUOUS DECK");
+      return;
+    }
+    this.mode = "test";
+    this.screen = "builder";
+    this.elapsed = 0;
+    this.physicsAccumulator = 0;
+    this.cargo = {
+      x: this.leftBank + 3,
+      y: this.bridgeY + 7,
+      vy: 0,
+      grounded: true,
+      speed: this.sector.cart === "scout" ? 92 : this.sector.cart === "ram" ? 65 : 78,
+      load: this.sector.load,
+      kind: this.sector.cart,
+      stopped: false,
+      angle: 0,
+      suspension: 0,
+    };
+    this.platform.gameplay(true);
+    this.foley.play("stamp");
+    this.notify(`${this.cargoLabel} RELEASED`);
+  }
+
+  private setDraft(): void {
+    this.mode = "draft";
+    this.platform.gameplay(false);
+    if (this.cargo) this.cargo.stopped = true;
+  }
+
+  private resetTrial(): void {
+    for (const joint of this.joints) {
+      if (joint.id === 1) {
+        joint.x = this.leftBank;
+        joint.y = this.bridgeY;
+      } else if (joint.id === 2) {
+        joint.x = this.rightBank;
+        joint.y = this.bridgeY;
+      }
+      joint.vx = 0;
+      joint.vy = 0;
+      joint.fracture = 0;
+    }
+    for (const member of this.members) {
+      member.snapped = false;
+      member.damage = 0;
+      member.stress = 0;
+    }
+    this.cargo = undefined;
+    this.mode = "draft";
+    this.platform.gameplay(false);
+    this.notify("TRIAL RESET — MEMBERS RESTORED");
+  }
+
+  private useRepair(): void {
+    if (this.data.repairs <= 0) {
+      this.notify("NO REPAIR BEATS IN THE KIT");
+      return;
+    }
+    this.data.repairs -= 1;
+    this.members.forEach((member) => {
+      member.snapped = false;
+      member.damage = 0;
+      member.stress = 0;
+    });
+    this.joints.forEach((joint) => { joint.fracture = 0; joint.vx = 0; joint.vy = 0; });
+    this.store.save();
+    this.notify("REPAIR BEAT: JOINTS PINNED AND MEMBERS PATCHED");
+    this.foley.play("stamp");
+  }
+
+  private finishRun(success: boolean): void {
+    if (!this.cargo || this.cargo.stopped && this.screen === "result") return;
+    this.cargo.stopped = true;
+    this.mode = "draft";
+    this.screen = "result";
+    this.resultSuccess = success;
+    this.platform.gameplay(false);
+    if (success) {
+      this.foley.play("stamp");
+      this.platform.happyTime();
+      this.recordScore();
+    } else {
+      this.foley.play("snap");
+      this.screenShake = 10;
+      this.notify("THE LOAD IS LOST — REDRAFT OR RESET");
+    }
+  }
+
+  private recordScore(): void {
+    const id = this.gauntletRun ? `gauntlet-${this.gauntletWave}` : `sector-${this.sectorIndex}`;
+    if (this.gauntletRun) {
+      this.data.gauntletBest = Math.max(this.data.gauntletBest, this.gauntletWave);
+    } else {
+      const oldBest = this.data.bestCosts[id] ?? Infinity;
+      if (this.spend < oldBest) this.data.bestCosts[id] = this.spend;
+      this.data.medals[id] = Math.max(this.data.medals[id] ?? 0, this.currentMedal);
+      if (!this.data.completedSectors.includes(id)) {
+        this.data.completedSectors.push(id);
+        const reward = Math.round(this.sector.reward * (this.data.riskEnabled ? 1.5 : 1));
+        this.data.scrap += reward;
+        this.notify(`SPAN CLEARED — ${reward} SCRAP RECOVERED`);
+      }
+      this.data.campaignUnlocked = Math.max(this.data.campaignUnlocked, this.sectorIndex + 1);
+      const savings = SECTORS.reduce((total, sector, index) => {
+        const best = this.data.bestCosts[`sector-${index}`];
+        return total + (best === undefined ? 0 : Math.max(0, sector.budget - best));
+      }, 0);
+      this.data.cumulativeSavings = savings;
+      if (this.sectorIndex === SECTORS.length - 1) this.data.gauntletUnlocked = true;
+    }
+    this.store.save();
+    void this.scores?.submit(this.data.cumulativeSavings);
+  }
+
+  private continueCampaign(): void {
+    if (this.screen === "shop") {
+      this.screen = "builder";
+      this.setDraft();
+      return;
+    }
+    if (this.gauntletRun) {
+      this.gauntletWave += 1;
+      const span = this.sector.span;
+      this.leftBank = (1000 - span) / 2;
+      this.rightBank = 1000 - this.leftBank;
+      this.clearBridge(false);
+      this.screen = "builder";
+      return;
+    }
+    if (this.sectorIndex >= SECTORS.length - 1) {
+      this.goTitle();
+      return;
+    }
+    this.sectorIndex += 1;
+    this.setSector(this.sectorIndex);
+    this.screen = "builder";
+    this.mode = "draft";
+    this.notify(`SECTOR ${this.sectorIndex + 1} / ${SECTORS.length}`);
+  }
+
+  private buyUpgrade(upgrade: string, price: number): void {
+    if (this.data.upgrades.includes(upgrade)) {
+      this.notify("WORKSHOP UPGRADE ALREADY FITTED");
+      return;
+    }
+    if (this.data.scrap < price) {
+      this.notify("NOT ENOUGH SCRAP");
+      return;
+    }
+    this.data.scrap -= price;
+    this.data.upgrades.push(upgrade);
+    this.store.save();
+    this.notify("WORKSHOP UPGRADE FITTED");
+    this.foley.play("stamp");
+  }
+
+  private burst(point: Point, color: string, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 0.7 + Math.random() * 2.5;
+      this.particles.push({
+        x: point.x,
+        y: point.y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1.3,
+        life: 0.35 + Math.random() * 0.5,
+        color,
+        size: 1.3 + Math.random() * 2.5,
+      });
+    }
+  }
+
+  private updateParticles(dt: number): void {
+    this.particles = this.particles.filter((particle) => {
+      particle.x += particle.vx;
+      particle.y += particle.vy;
+      particle.vy += 0.035;
+      particle.life -= dt;
+      return particle.life > 0;
+    });
+  }
+}
