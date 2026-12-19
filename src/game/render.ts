@@ -42,6 +42,7 @@ export class GameRenderer {
       if (game.screen === "result") this.drawResult(ctx, game, fontScale);
     }
     this.drawMessage(ctx, game, fontScale);
+    this.drawMemberMenu(ctx, game, fontScale);
     ctx.restore();
   }
 
@@ -486,6 +487,7 @@ export class GameRenderer {
     if (game.sector.world === "Green Valley") this.drawForestDetails(ctx, game);
     this.drawAnchors(ctx, game);
     this.drawMembers(ctx, game, ui);
+    this.drawConnectionTargets(ctx, game);
     this.drawGhostMember(ctx, game, ui);
     this.drawJoints(ctx, game);
     this.drawCargo(ctx, game);
@@ -1184,19 +1186,35 @@ export class GameRenderer {
       }
       if (game.mode === "test" && ratio > 0.06) this.drawStressMark(ctx, a, b, member.stressType, ratio, ui);
     }
+    const selected = game.members.find((member) => member.id === game.selectedMemberId);
+    const a = selected && joints.get(selected.a);
+    const b = selected && joints.get(selected.b);
+    if (a && b) {
+      ctx.save();
+      ctx.strokeStyle = "#F3C86B";
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   private drawGhostMember(ctx: Canvas, game: CartGame, ui: number): void {
     if (!game.dragStart || !game.pointer || game.mode !== "draft") return;
     const start = game.dragStart;
-    const end = game.snapPoint(game.pointer);
+    const connection = game.placementPoint(game.pointer);
+    const end = connection ?? game.snapPoint(game.pointer);
     ctx.save();
     const material = game.tool === "pin" || game.tool === "gusset" || game.tool === "delete" ? undefined : MATERIALS[game.tool];
     const length = Math.hypot(end.x - start.x, end.y - start.y);
     const angle = Math.round(Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI);
     const overLength = material && !material.deck && length > material.maxLength;
-    ctx.strokeStyle = overLength ? crimson : game.tool === "cable" || game.tool === "twinCable" ? brass : "#E8E3D0";
-    ctx.globalAlpha = 0.55;
+    const invalid = !connection || Boolean(overLength);
+    ctx.strokeStyle = invalid ? crimson : game.tool === "cable" || game.tool === "twinCable" ? brass : "#E8E3D0";
+    ctx.globalAlpha = 0.78;
     ctx.lineWidth = game.tool === "deck" || game.tool === "reinforced" ? 10 : 4;
     ctx.setLineDash(game.tool === "cable" || game.tool === "twinCable" ? [5, 5] : []);
     ctx.beginPath();
@@ -1205,23 +1223,108 @@ export class GameRenderer {
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.fillStyle = "#F2E1C5";
-    ctx.strokeStyle = "#3A251C";
+    ctx.strokeStyle = invalid ? crimson : "#3A251C";
     for (const point of [start, end]) {
       ctx.beginPath();
-      ctx.arc(point.x, point.y, 5, 0, Math.PI * 2);
+      ctx.arc(point.x, point.y, point === end && invalid ? 8 : 5, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
-    ctx.fillStyle = overLength ? crimson : ink;
+    ctx.fillStyle = invalid ? crimson : ink;
     ctx.font = `bold ${11 * ui}px Georgia, serif`;
     ctx.textAlign = "center";
     ctx.fillText(
       overLength
         ? `OVER-LENGTH  ·  ${Math.round(length)}u / ${material.maxLength}u  ·  ${angle}°`
-        : `${Math.round(length)}u  ·  ${angle}°`,
+        : invalid ? "CONNECT TO A MARKED JOINT" : `${Math.round(length)}u  ·  ${angle}°`,
       (start.x + end.x) / 2,
       (start.y + end.y) / 2 - 15,
     );
+    ctx.restore();
+  }
+
+  private drawMemberMenu(ctx: Canvas, game: CartGame, ui: number): void {
+    const menu = game.memberMenu;
+    if (!menu || game.screen !== "builder" || game.mode !== "draft") return;
+    const member = game.members.find((item) => item.id === menu.memberId);
+    if (!member) return;
+    const materials = ["deck", "reinforced", "strut", "cable", "twinCable"] as const;
+    const options = menu.editing
+      ? [
+          ...materials.map((kind) => ({
+            label: MATERIALS[kind].label.toUpperCase(),
+            id: `piece:material:${kind}`,
+          })),
+          { label: "BACK", id: "piece:back" },
+        ]
+      : [
+          { label: "SPLIT MEMBER", id: "piece:split" },
+          { label: "DELETE MEMBER", id: "piece:delete" },
+          { label: "EDIT MATERIAL", id: "piece:edit" },
+          { label: "CLOSE", id: "piece:close" },
+        ];
+    const padding = 7 * ui;
+    const width = (menu.editing ? 166 : 148) * ui;
+    const headerHeight = 28 * ui;
+    const rowHeight = 27 * ui;
+    const height = padding * 2 + headerHeight + rowHeight * options.length;
+    const x = Math.max(8 * ui, Math.min(1000 - width - 8 * ui, menu.x + 10 * ui));
+    const y = Math.max(8 * ui, Math.min(game.stageHeight - height - 8 * ui, menu.y + 10 * ui));
+    ctx.save();
+    ctx.fillStyle = "rgba(31, 35, 31, .97)";
+    ctx.strokeStyle = "#D2B47A";
+    ctx.lineWidth = 1.5;
+    ctx.shadowColor = "rgba(0, 0, 0, .48)";
+    ctx.shadowBlur = 12 * ui;
+    ctx.fillRect(x, y, width, height);
+    ctx.shadowBlur = 0;
+    ctx.strokeRect(x, y, width, height);
+    this.text(ctx, menu.editing ? "EDIT MATERIAL" : `${member.kind.toUpperCase()} MEMBER`, x + width / 2, y + 18 * ui, 9.5, ui, "#E8CC94", "bold", "center");
+    ctx.restore();
+    const splitProjection = (() => {
+      const a = game.joints.find((joint) => joint.id === member.a);
+      const b = game.joints.find((joint) => joint.id === member.b);
+      if (!a || !b) return undefined;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lengthSquared = dx * dx + dy * dy;
+      const fraction = lengthSquared === 0
+        ? 0
+        : Math.max(0, Math.min(1, ((menu.point.x - a.x) * dx + (menu.point.y - a.y) * dy) / lengthSquared));
+      return fraction > 0.08 && fraction < 0.92;
+    })();
+    options.forEach((option, index) => {
+      const rect = {
+        x: x + padding,
+        y: y + padding + headerHeight + index * rowHeight,
+        width: width - padding * 2,
+        height: rowHeight - 3 * ui,
+      };
+      this.button(
+        ctx,
+        game,
+        rect,
+        option.label,
+        option.id,
+        ui,
+        false,
+        option.id === "piece:split" && !splitProjection,
+      );
+    });
+  }
+
+  private drawConnectionTargets(ctx: Canvas, game: CartGame): void {
+    if (!game.dragStart || game.mode !== "draft") return;
+    ctx.save();
+    for (const joint of game.joints) {
+      ctx.strokeStyle = joint.fixed ? "#F3C86B" : "#7DFFB2";
+      ctx.fillStyle = joint.fixed ? "rgba(243, 200, 107, .16)" : "rgba(125, 255, 178, .12)";
+      ctx.lineWidth = joint.fixed ? 2 : 1.5;
+      ctx.beginPath();
+      ctx.arc(joint.x, joint.y, joint.fixed ? 13 : 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1370,75 +1473,139 @@ export class GameRenderer {
   }
 
   private drawCargo(ctx: Canvas, game: CartGame): void {
-    if (game.mode !== "test" || !game.cargo) return;
-    const { x, y, kind } = game.cargo;
+    const cargo = game.cargo;
+    if (!cargo) return;
     ctx.save();
-    ctx.translate(x, y - 7);
-    ctx.strokeStyle = "#292820";
-    ctx.fillStyle = "#ae4933";
-    ctx.lineWidth = 2;
-    if (kind === "ram") {
-      ctx.fillStyle = "#756044";
-      ctx.fillRect(-20, -14, 40, 16);
-      ctx.fillStyle = "#433d31";
-      ctx.fillRect(-10, -28, 20, 13);
-      ctx.strokeStyle = "#403329";
+    ctx.translate(cargo.x, cargo.y);
+    ctx.rotate(cargo.angle);
+    ctx.fillStyle = "rgba(12, 25, 26, .32)";
+    ctx.beginPath();
+    ctx.ellipse(2, 8, 39, 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#303938";
+    ctx.strokeStyle = "#182321";
+    ctx.lineWidth = 1.5;
+    for (const wheelX of [-25, -11, 17, 31]) {
       ctx.beginPath();
-      ctx.moveTo(-25, -5);
-      ctx.lineTo(27, -5);
-      ctx.lineTo(35, -1);
-      ctx.lineTo(26, 3);
-      ctx.lineTo(-25, 3);
-      ctx.stroke();
-    } else if (kind === "keg") {
-      ctx.fillStyle = "#844a2e";
-      ctx.beginPath();
-      ctx.ellipse(0, -11, 12, 12, 0, 0, Math.PI * 2);
+      ctx.arc(wheelX, 0, 7.5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = "#d1bb89";
-      ctx.beginPath();
-      ctx.moveTo(-9, -17);
-      ctx.lineTo(9, -17);
-      ctx.moveTo(-11, -7);
-      ctx.lineTo(11, -7);
       ctx.stroke();
-      ctx.fillStyle = "#312b22";
-      ctx.fillRect(9, -19, 13, 3);
-    } else if (kind === "scout") {
-      ctx.fillStyle = "#5a5345";
-      ctx.fillRect(-16, -24, 30, 20);
-      ctx.strokeStyle = "#d0bd91";
-      ctx.lineWidth = 1.2;
-      for (let i = -10; i <= 10; i += 7) {
+      ctx.fillStyle = "#A9B2A8";
+      ctx.beginPath();
+      ctx.arc(wheelX, 0, 4.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#D6B86F";
+      ctx.beginPath();
+      ctx.arc(wheelX, 0, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.save();
+      ctx.translate(wheelX, 0);
+      ctx.rotate(cargo.wheelRotation);
+      ctx.strokeStyle = "#46504A";
+      ctx.lineWidth = 0.8;
+      for (let spoke = 0; spoke < 4; spoke++) {
+        ctx.rotate(Math.PI / 2);
         ctx.beginPath();
-        ctx.moveTo(i, -23);
-        ctx.lineTo(i, -5);
+        ctx.moveTo(0, -2);
+        ctx.lineTo(0, -3.8);
         ctx.stroke();
       }
-      ctx.fillStyle = "#d6c48f";
-      ctx.beginPath();
-      ctx.arc(0, -30, 5, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.fillStyle = "#625442";
-      ctx.fillRect(-17, -18, 34, 15);
-      ctx.fillStyle = "#bd9b61";
-      ctx.fillRect(-9, -25, 16, 8);
-      ctx.fillStyle = "#d7c6a2";
-      ctx.beginPath();
-      ctx.arc(0, -21, 3, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.restore();
+      ctx.fillStyle = "#303938";
     }
-    ctx.fillStyle = "#312a20";
+
+    ctx.fillStyle = "#35443E";
+    ctx.fillRect(-34, -12, 70, 5);
+    ctx.fillStyle = "#6D5537";
+    ctx.fillRect(-33, -29, 42, 18);
+    ctx.fillStyle = "#947345";
+    ctx.fillRect(-33, -30, 43, 3);
+    ctx.strokeStyle = "#C4A66B";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-30, -26, 36, 12);
+    for (const plankY of [-23, -19, -15]) {
+      ctx.beginPath();
+      ctx.moveTo(-29, plankY);
+      ctx.lineTo(5, plankY);
+      ctx.stroke();
+    }
+
+    if (cargo.kind === "keg") {
+      ctx.fillStyle = "#7F452E";
+      ctx.beginPath();
+      ctx.ellipse(-12, -30, 11, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#D2B47A";
+      ctx.beginPath();
+      ctx.moveTo(-22, -32);
+      ctx.lineTo(-2, -32);
+      ctx.moveTo(-22, -28);
+      ctx.lineTo(-2, -28);
+      ctx.stroke();
+    } else if (cargo.kind === "ram") {
+      ctx.fillStyle = "#564B38";
+      ctx.fillRect(-26, -40, 26, 10);
+      ctx.fillStyle = "#C1A46B";
+      ctx.fillRect(-23, -43, 20, 3);
+      ctx.fillRect(-22, -30, 3, 4);
+      ctx.fillRect(-7, -30, 3, 4);
+    } else if (cargo.kind === "scout") {
+      ctx.fillStyle = "#4E554A";
+      ctx.fillRect(-29, -39, 32, 10);
+      ctx.strokeStyle = "#D1C49B";
+      ctx.lineWidth = 1.4;
+      for (const x of [-25, -17, -9, -1]) {
+        ctx.beginPath();
+        ctx.moveTo(x, -38);
+        ctx.lineTo(x, -30);
+        ctx.stroke();
+      }
+    } else {
+      ctx.fillStyle = "#B58D52";
+      ctx.fillRect(-26, -38, 13, 8);
+      ctx.fillStyle = "#D3B476";
+      ctx.fillRect(-12, -36, 11, 6);
+      ctx.strokeStyle = "#735737";
+      ctx.strokeRect(-26, -38, 13, 8);
+      ctx.strokeRect(-12, -36, 11, 6);
+    }
+
+    ctx.fillStyle = "#9A3F2F";
     ctx.beginPath();
-    ctx.arc(-11, 0, 6, 0, Math.PI * 2);
-    ctx.arc(12, 0, 6, 0, Math.PI * 2);
+    ctx.moveTo(8, -11);
+    ctx.lineTo(10, -34);
+    ctx.quadraticCurveTo(11, -39, 17, -40);
+    ctx.lineTo(27, -40);
+    ctx.quadraticCurveTo(31, -39, 33, -34);
+    ctx.lineTo(36, -12);
+    ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = "#b9ad91";
+    ctx.strokeStyle = "#4C392D";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.fillStyle = "#6E9DA1";
     ctx.beginPath();
-    ctx.arc(-11, 0, 2, 0, Math.PI * 2);
-    ctx.arc(12, 0, 2, 0, Math.PI * 2);
+    ctx.moveTo(15, -36);
+    ctx.lineTo(25, -36);
+    ctx.lineTo(29, -25);
+    ctx.lineTo(14, -25);
+    ctx.closePath();
     ctx.fill();
+    ctx.strokeStyle = "#D8C78F";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#F5D988";
+    ctx.beginPath();
+    ctx.ellipse(34, -17, 2.4, 3.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#303638";
+    ctx.fillRect(32, -11, 7, 3);
+    ctx.fillRect(-35, -12, 5, 3);
+    ctx.fillStyle = "#E8E0C8";
+    ctx.fillRect(33, -13, 3, 2);
+    ctx.fillStyle = "#715438";
+    ctx.fillRect(11, -9, 18, 2);
     ctx.restore();
   }
 
@@ -1994,24 +2161,34 @@ export class GameRenderer {
     if (!preview) return;
     const unlocked = previewIndex <= game.data.campaignUnlocked;
 
-    const previewRect = { x: 20, y: 126, width: 960, height: 150 };
+    const heightScale = Math.min(1, Math.max(0.65, (game.stageHeight - 40) / 522));
+    const previewY = 126 * heightScale;
+    const previewHeight = 150 * heightScale;
+    const previewRect = { x: 20, y: previewY, width: 960, height: previewHeight };
     ctx.fillStyle = "rgba(20, 49, 48, .96)";
     ctx.strokeStyle = "rgba(224, 205, 150, .52)";
     ctx.strokeRect(previewRect.x, previewRect.y, previewRect.width, previewRect.height);
     ctx.fillRect(previewRect.x, previewRect.y, previewRect.width, previewRect.height);
     this.drawSectorPreview(ctx, previewRect.x + 12, previewRect.y + 12, 320, previewRect.height - 24, previewIndex, unlocked);
-    this.text(ctx, `CONTRACT ${String(previewIndex + 1).padStart(2, "0")}`, 355, 160, 10, ui, "#E8C86F", "bold");
-    this.text(ctx, preview.name.toUpperCase(), 355, 192, 18, ui, "#FFF9E9", "bold");
-    this.text(ctx, preview.subtitle, 355, 218, 10, ui, "#CFE2CF");
-    this.button(ctx, game, { x: 700, y: 158, width: 252, height: 54 }, unlocked ? "START CONTRACT" : "LOCKED", "play-selected", ui, true, !unlocked);
+    this.text(ctx, `CONTRACT ${String(previewIndex + 1).padStart(2, "0")}`, 355, previewY + 34 * heightScale, 10, ui, "#E8C86F", "bold");
+    this.text(ctx, preview.name.toUpperCase(), 355, previewY + 66 * heightScale, 18, ui, "#FFF9E9", "bold");
+    this.text(ctx, preview.subtitle, 355, previewY + 92 * heightScale, 10, ui, "#CFE2CF");
+    const startRect = {
+      x: 700,
+      y: previewY + (previewHeight - 64 * heightScale) / 2,
+      width: 252,
+      height: 54 * heightScale,
+    };
+    this.button(ctx, game, startRect, unlocked ? "START CONTRACT" : "LOCKED", "play-selected", ui, true, !unlocked);
 
     const columns = 5;
     const gap = 8;
     const cardW = (960 - gap * (columns - 1)) / columns;
-    const cardH = 118;
+    const cardsTop = previewY + previewHeight + 16 * heightScale;
+    const cardH = Math.min(118 * heightScale, (game.stageHeight - 70 - cardsTop - 10 * heightScale) / 2);
     sectors.forEach(({ sector, index }, localIndex) => {
       const x = 20 + (localIndex % columns) * (cardW + gap);
-      const y = 292 + Math.floor(localIndex / columns) * (cardH + 10);
+      const y = cardsTop + Math.floor(localIndex / columns) * (cardH + 10 * heightScale);
       const isUnlocked = index <= game.data.campaignUnlocked;
       const selected = game.selectedLevelIndex === index;
       const medal = game.data.medals[`sector-${index}`] ?? 0;
@@ -2023,16 +2200,16 @@ export class GameRenderer {
       ctx.lineWidth = selected ? 2.5 : 1;
       ctx.fillRect(x, y, cardW, cardH);
       ctx.strokeRect(x, y, cardW, cardH);
-      this.drawSectorPreview(ctx, x + 6, y + 6, cardW - 12, 52, index, isUnlocked);
-      this.text(ctx, `${index + 1}. ${sector.name.toUpperCase()}`, x + 8, y + 78, 9, ui, isUnlocked ? "#FFF9E9" : "#AFA99C", "bold");
-      this.drawMedalPips(ctx, x + 10, y + 98, medal, ui);
-      this.text(ctx, isUnlocked ? "OPEN" : "LOCKED", x + cardW - 8, y + 102, 8, ui, isUnlocked ? "#A9D6AF" : "#B0A899", "bold", "right");
+      this.drawSectorPreview(ctx, x + 6, y + 6 * heightScale, cardW - 12, cardH * 0.43, index, isUnlocked);
+      this.text(ctx, `${index + 1}. ${sector.name.toUpperCase()}`, x + 8, y + cardH * 0.68, 9, ui, isUnlocked ? "#FFF9E9" : "#AFA99C", "bold");
+      this.drawMedalPips(ctx, x + 10, y + cardH * 0.86, medal, ui);
+      this.text(ctx, isUnlocked ? "OPEN" : "LOCKED", x + cardW - 8, y + cardH * 0.9, 8, ui, isUnlocked ? "#A9D6AF" : "#B0A899", "bold", "right");
       ctx.restore();
     });
   }
 
   private drawLevelSelect(ctx: Canvas, game: CartGame, ui: number): void {
-    const compact = ui > 1.15;
+    const compact = ui > 1.15 || game.stageHeight < 650;
     const worlds = ["GREEN VALLEY", "RUGGED CANYONS", "INDUSTRIAL FRONTIER", "MOUNTAIN STORMS", "GRAND ENGINEERING"];
     const worldNames = ["Green Valley", "Rugged Canyons", "Industrial Frontier", "Mountain Storms", "Grand Engineering"] as const;
     const selectedWorld = worldNames[game.campaignWorld];
@@ -2044,12 +2221,12 @@ export class GameRenderer {
     this.text(ctx, "CAMPAIGN ATLAS", 36, 46, 22, ui, "#FFF9E9", "bold");
     this.text(ctx, `${selectedWorld.toUpperCase()}  ·  ${sectors.length} CONTRACTS`, 964, 46, 10, ui, "#E8C86F", "bold", "right");
 
-    const tabGap = compact ? 6 : 8;
-    const tabY = 68;
+    const heightScale = compact ? Math.min(1, Math.max(0.65, (game.stageHeight - 40) / 522)) : 1;
+    const tabY = 68 * heightScale;
     const tabW = compact ? 188 : 181;
     worlds.forEach((label, worldIndex) => {
       const tabX = compact ? 20 + worldIndex * 192 : 36 + worldIndex * 189;
-      this.button(ctx, game, { x: tabX, y: tabY, width: tabW, height: compact ? 44 : 42 }, compact ? `${worldIndex + 1}` : label, `world:${worldIndex}`, ui, game.campaignWorld === worldIndex);
+      this.button(ctx, game, { x: tabX, y: tabY, width: tabW, height: (compact ? 44 : 42) * heightScale }, compact ? `${worldIndex + 1}  ${label}` : label, `world:${worldIndex}`, ui, game.campaignWorld === worldIndex);
     });
 
     if (compact) {

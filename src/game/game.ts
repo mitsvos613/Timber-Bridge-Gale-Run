@@ -71,6 +71,8 @@ export class CartGame {
   cargo?: Cargo;
   buttons: HitButton[] = [];
   dragStart?: Point;
+  selectedMemberId?: number;
+  memberMenu?: { memberId: number; x: number; y: number; point: Point; editing: boolean };
   pointer?: Point;
   screenPointer?: Point;
   panStart?: Point;
@@ -85,6 +87,7 @@ export class CartGame {
   soundOn = true;
   private nextJointId = 1;
   private nextMemberId = 1;
+  private dragOrigin?: Point;
   private undoEntries: UndoEntry[] = [];
   private redoEntries: UndoEntry[] = [];
   private adPaused = false;
@@ -93,6 +96,7 @@ export class CartGame {
   private savedTestState = false;
   private shopFromResult = false;
   private physicsAccumulator = 0;
+  private trialSnapshot?: { joints: Joint[]; members: Member[] };
   campaignWorld = 0;
   selectedLevelIndex = 0;
   selectedJointId?: number;
@@ -130,7 +134,7 @@ export class CartGame {
   }
 
   get bounds(): BridgeBounds {
-    return { left: this.leftBank, right: this.rightBank, groundY: this.groundY };
+    return { left: this.leftBank, right: this.rightBank, groundY: this.groundY, platformY: this.bridgeY };
   }
 
   get riskBudget(): number {
@@ -149,7 +153,10 @@ export class CartGame {
     const shift = this.bridgeY - oldY;
     if (shift && this.joints.length) {
       for (const joint of this.joints) joint.y += shift;
-      if (this.cargo) this.cargo.y += shift;
+      if (this.cargo) {
+        this.cargo.y += shift;
+        this.cargo.startY += shift;
+      }
     }
   }
 
@@ -207,6 +214,9 @@ export class CartGame {
 
   beginDrag(point: Point): void {
     if (this.screen !== "builder" || this.mode !== "draft") return;
+    this.dragOrigin = undefined;
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
     if (this.tool === "delete") {
       this.deleteMember(point);
       return;
@@ -219,9 +229,19 @@ export class CartGame {
       this.placeGusset(point);
       return;
     }
-    const selected = this.nearestJoint(point, 14);
+    const selected = this.nearestJoint(point, 24);
+    const connection = this.connectionPoint(point);
+    if (!connection) {
+      this.dragStart = undefined;
+      this.pointer = undefined;
+      this.selectedJointId = undefined;
+      this.notify("START FROM A FIXED MOUNT OR EXISTING STRUCTURAL JOINT");
+      this.foley.play("tap");
+      return;
+    }
     this.selectedJointId = selected?.id;
-    this.dragStart = this.snapPoint(point);
+    this.dragStart = connection;
+    this.dragOrigin = { ...point };
     this.pointer = point;
   }
 
@@ -267,9 +287,28 @@ export class CartGame {
   endDrag(point: Point): void {
     if (!this.dragStart || this.mode !== "draft") return;
     const start = this.dragStart;
+    const origin = this.dragOrigin;
+    if (origin && Math.hypot(point.x - origin.x, point.y - origin.y) <= 8) {
+      const hit = this.nearestMember(point, 16);
+      if (hit) {
+        this.dragStart = undefined;
+        this.dragOrigin = undefined;
+        this.pointer = undefined;
+        this.openMemberMenu(hit.member, point);
+        return;
+      }
+    }
+    const end = this.placementPoint(point);
+    const allowNewEndpoint = Boolean(end && !this.connectionPoint(point));
     this.dragStart = undefined;
+    this.dragOrigin = undefined;
     this.pointer = undefined;
-    this.placeMember(start, point);
+    if (!end) {
+      this.notify("CONNECT TO A FIXED MOUNT OR EXISTING STRUCTURAL JOINT");
+      this.foley.play("tap");
+      return;
+    }
+    this.placeMember(start, end, allowNewEndpoint);
   }
 
   addButton(id: string, rect: Rect): void {
@@ -288,6 +327,14 @@ export class CartGame {
   }
 
   activate(id: string): void {
+    if (!id.startsWith("piece:")) {
+      this.memberMenu = undefined;
+      this.selectedMemberId = undefined;
+    }
+    if (id.startsWith("piece:")) {
+      this.activatePieceMenu(id.slice(6));
+      return;
+    }
     if (id.startsWith("tool:")) {
       this.chooseTool(id.slice(5) as ToolKind);
       return;
@@ -545,11 +592,57 @@ export class CartGame {
     this.nextMemberId = 1;
   }
 
+  private resetVehicle(): void {
+    const startX = Math.max(28, this.leftBank - 42);
+    const startY = this.bridgeY - 13;
+    const speed = this.sector.cart === "scout" ? 92 : this.sector.cart === "ram" ? 65 : 78;
+    if (this.cargo) {
+      Object.assign(this.cargo, {
+        x: startX,
+        y: startY,
+        vx: 0,
+        vy: 0,
+        grounded: true,
+        speed,
+        load: this.sector.load,
+        kind: this.sector.cart,
+        stopped: true,
+        active: false,
+        angle: 0,
+        suspension: 0,
+        wheelRotation: 0,
+        startX,
+        startY,
+      });
+      return;
+    }
+    this.cargo = {
+      x: startX,
+      y: startY,
+      vx: 0,
+      vy: 0,
+      grounded: true,
+      speed,
+      load: this.sector.load,
+      kind: this.sector.cart,
+      stopped: true,
+      active: false,
+      angle: 0,
+      suspension: 0,
+      wheelRotation: 0,
+      startX,
+      startY,
+    };
+  }
+
   private clearBridge(notify = true): void {
     this.mode = "draft";
+    this.trialSnapshot = undefined;
     this.dragStart = undefined;
+    this.dragOrigin = undefined;
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
     this.pointer = undefined;
-    this.cargo = undefined;
     this.joints = [];
     this.members = [];
     this.undoEntries = [];
@@ -582,19 +675,7 @@ export class CartGame {
         gusset: false,
       });
     }
-    for (const pin of this.sector.allowedPins ?? []) {
-      this.joints.push({
-        id: this.nextJointId++,
-        x: pin.x,
-        y: this.bridgeY + pin.y,
-        fixed: true,
-        vx: 0,
-        vy: 0,
-        fracture: 0,
-        paid: 0,
-        gusset: false,
-      });
-    }
+    this.resetVehicle();
     this.resetCamera();
     if (notify) this.notify("DRAFT CLEARED — ALL TIMBER REFUNDED");
   }
@@ -605,6 +686,153 @@ export class CartGame {
     const x = Math.round(point.x / 20) * 20;
     const y = Math.round(point.y / 20) * 20;
     return { x, y };
+  }
+
+  connectionPoint(point: Point): Point | undefined {
+    if (!this.isInBuildArea(point)) return undefined;
+    const joint = this.nearestJoint(point, 24);
+    if (joint) return { x: joint.x, y: joint.y };
+    let nearest: { point: Point; distance: number; t: number } | undefined;
+    for (const member of this.members) {
+      if (member.snapped) continue;
+      const a = this.joints.find((item) => item.id === member.a);
+      const b = this.joints.find((item) => item.id === member.b);
+      if (!a || !b) continue;
+      const projection = nearestPointOnSegment(point, a, b);
+      if (projection.t < 0.06 || projection.t > 0.94 || projection.distance > 16) continue;
+      if (!nearest || projection.distance < nearest.distance) nearest = projection;
+    }
+    return nearest && this.isInBuildArea(nearest.point) ? nearest.point : undefined;
+  }
+
+  placementPoint(point: Point): Point | undefined {
+    const connection = this.connectionPoint(point);
+    if (connection) return connection;
+    if (!this.dragStart || !this.isInBuildArea(point)) return undefined;
+    const snapped = this.snapPoint(point);
+    return this.isInBuildArea(snapped) ? snapped : undefined;
+  }
+
+  private nearestMember(point: Point, maxDistance: number): { member: Member; point: Point; distance: number; t: number } | undefined {
+    let nearest: { member: Member; point: Point; distance: number; t: number } | undefined;
+    for (const member of this.members) {
+      if (member.snapped) continue;
+      const a = this.joints.find((joint) => joint.id === member.a);
+      const b = this.joints.find((joint) => joint.id === member.b);
+      if (!a || !b) continue;
+      const projection = nearestPointOnSegment(point, a, b);
+      if (projection.distance > maxDistance) continue;
+      if (!nearest || projection.distance < nearest.distance) nearest = { member, ...projection };
+    }
+    return nearest;
+  }
+
+  private openMemberMenu(member: Member, point: Point): void {
+    const screenPoint = this.screenPointer ?? {
+      x: 500 + this.cameraX + (point.x - 500) * this.cameraZoom,
+      y: this.bridgeY + this.cameraY + (point.y - this.bridgeY) * this.cameraZoom,
+    };
+    this.selectedMemberId = member.id;
+    this.memberMenu = {
+      memberId: member.id,
+      x: screenPoint.x,
+      y: screenPoint.y,
+      point: { ...point },
+      editing: false,
+    };
+  }
+
+  private activatePieceMenu(action: string): void {
+    const menu = this.memberMenu;
+    if (!menu) return;
+    if (action === "edit") {
+      menu.editing = true;
+      return;
+    }
+    if (action === "back") {
+      menu.editing = false;
+      return;
+    }
+    if (action === "close") {
+      this.memberMenu = undefined;
+      this.selectedMemberId = undefined;
+      return;
+    }
+    if (action === "split") {
+      this.splitMember(menu.memberId, menu.point);
+    } else if (action === "delete") {
+      this.deleteMember(menu.point);
+    } else if (action.startsWith("material:")) {
+      const kind = action.slice(9) as MaterialKind;
+      if (kind in MATERIALS) this.editMemberMaterial(menu.memberId, kind);
+    }
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
+  }
+
+  private splitMember(memberId: number, point: Point): void {
+    const member = this.members.find((item) => item.id === memberId && !item.snapped);
+    const a = member && this.joints.find((joint) => joint.id === member.a);
+    const b = member && this.joints.find((joint) => joint.id === member.b);
+    if (!member || !a || !b) return;
+    const projection = nearestPointOnSegment(point, a, b);
+    if (projection.t < 0.08 || projection.t > 0.92) {
+      this.notify("SPLIT CLOSER TO THE MIDDLE OF THE MEMBER");
+      return;
+    }
+    const snapshot = this.makeSnapshot();
+    const createdJoints: number[] = [];
+    const createdMembers: Member[] = [];
+    const replacedMembers: Member[] = [];
+    const joint = this.splitMemberAt(member, projection.point, projection.t, createdJoints, createdMembers, replacedMembers);
+    if (!joint) return;
+    this.undoEntries.push({
+      members: createdMembers.map((item) => item.id),
+      joints: createdJoints,
+      replacedMembers,
+      snapshot,
+    });
+    this.redoEntries = [];
+    this.foley.play("stamp");
+    this.notify("MEMBER SPLIT — NEW STRUCTURAL JOINT ADDED");
+  }
+
+  private editMemberMaterial(memberId: number, kind: MaterialKind): void {
+    const member = this.members.find((item) => item.id === memberId && !item.snapped);
+    if (!member) return;
+    if (this.sector.restrictedMaterials?.length && !this.sector.restrictedMaterials.includes(kind)) {
+      this.notify("MATERIAL LOCKED — THIS CONTRACT RESTRICTS AVAILABLE MEMBERS");
+      return;
+    }
+    const a = this.joints.find((joint) => joint.id === member.a);
+    const b = this.joints.find((joint) => joint.id === member.b);
+    if (!a || !b) return;
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    if (length > MATERIALS[kind].maxLength) {
+      this.notify(`${MATERIALS[kind].label.toUpperCase()} LIMIT ${MATERIALS[kind].maxLength} — MEMBER IS TOO LONG`);
+      return;
+    }
+    const cost = Math.max(1, Math.ceil(length * this.costRate(kind)));
+    if (this.spend - member.cost + cost > this.effectiveBudget) {
+      this.notify("BUDGET EXCEEDED — CANNOT UPGRADE THIS MEMBER");
+      return;
+    }
+    const snapshot = this.makeSnapshot();
+    this.spend += cost - member.cost;
+    member.kind = kind;
+    member.cost = cost;
+    member.weight = length * MATERIALS[kind].weightPerUnit;
+    member.stress = 0;
+    member.damage = 0;
+    this.undoEntries.push({ members: [], joints: [], snapshot });
+    this.redoEntries = [];
+    this.foley.play(kind === "cable" || kind === "twinCable" ? "cable" : "timber");
+    this.notify(`MEMBER EDITED — ${MATERIALS[kind].label.toUpperCase()}`);
+  }
+
+  private isInBuildArea(point: Point): boolean {
+    return point.x >= 0 && point.x <= 1000 &&
+      point.y >= this.bridgeY - 180 && point.y <= this.groundY + 140;
   }
 
   private nearestJoint(point: Point, distance = 19): Joint | undefined {
@@ -618,8 +846,8 @@ export class CartGame {
     created: number[],
     createdMembers: Member[],
     replacedMembers: Member[],
-  ): Joint {
-    const joint = this.nearestJoint(point);
+  ): Joint | undefined {
+    const joint = this.nearestJoint(point, 24);
     if (joint) return joint;
     let nearest: { member: Member; point: Point; distance: number; t: number } | undefined;
     for (const member of this.members) {
@@ -627,61 +855,28 @@ export class CartGame {
       const b = this.joints.find((item) => item.id === member.b);
       if (!a || !b || member.snapped) continue;
       const projection = nearestPointOnSegment(point, a, b);
-      if (projection.t < 0.08 || projection.t > 0.92 || projection.distance > 10) continue;
+      if (projection.t < 0.06 || projection.t > 0.94 || projection.distance > 16) continue;
       if (!nearest || projection.distance < nearest.distance) {
         nearest = { member, ...projection };
       }
     }
-    if (nearest) {
-      const splitJoint: Joint = {
-        id: this.nextJointId++,
-        ...nearest.point,
-        fixed: false,
-        vx: 0,
-        vy: 0,
-        fracture: 0,
-        paid: 0,
-        gusset: false,
-      };
-      const original = nearest.member;
-      const pieces = [
-        {
-          ...original,
-          id: this.nextMemberId++,
-          b: splitJoint.id,
-          rest: original.rest * nearest.t,
-          cost: Math.floor(original.cost * nearest.t),
-          weight: original.weight * nearest.t,
-          stress: 0,
-          damage: 0,
-          snapped: false,
-        },
-        {
-          ...original,
-          id: this.nextMemberId++,
-          a: splitJoint.id,
-          rest: original.rest * (1 - nearest.t),
-          cost: original.cost - Math.floor(original.cost * nearest.t),
-          weight: original.weight * (1 - nearest.t),
-          stress: 0,
-          damage: 0,
-          snapped: false,
-        },
-      ];
-      this.members = this.members.filter((item) => item.id !== original.id);
-      if (!createdMembers.some((item) => item.id === original.id) &&
-          !replacedMembers.some((item) => item.id === original.id)) {
-        replacedMembers.push(original);
-      }
-      this.members.push(...pieces);
-      createdMembers.push(...pieces);
-      created.push(splitJoint.id);
-      this.joints.push(splitJoint);
-      return splitJoint;
-    }
-    const newJoint: Joint = {
+    return nearest
+      ? this.splitMemberAt(nearest.member, nearest.point, nearest.t, created, createdMembers, replacedMembers)
+      : undefined;
+  }
+
+  private splitMemberAt(
+    original: Member,
+    point: Point,
+    fraction: number,
+    created: number[],
+    createdMembers: Member[],
+    replacedMembers: Member[],
+  ): Joint | undefined {
+    if (fraction <= 0.06 || fraction >= 0.94) return undefined;
+    const splitJoint: Joint = {
       id: this.nextJointId++,
-      ...this.snapPoint(point),
+      ...point,
       fixed: false,
       vx: 0,
       vy: 0,
@@ -689,9 +884,41 @@ export class CartGame {
       paid: 0,
       gusset: false,
     };
-    this.joints.push(newJoint);
-    created.push(newJoint.id);
-    return newJoint;
+    const firstCost = Math.floor(original.cost * fraction);
+    const pieces = [
+      {
+        ...original,
+        id: this.nextMemberId++,
+        b: splitJoint.id,
+        rest: original.rest * fraction,
+        cost: firstCost,
+        weight: original.weight * fraction,
+        stress: 0,
+        damage: 0,
+        snapped: false,
+      },
+      {
+        ...original,
+        id: this.nextMemberId++,
+        a: splitJoint.id,
+        rest: original.rest * (1 - fraction),
+        cost: original.cost - firstCost,
+        weight: original.weight * (1 - fraction),
+        stress: 0,
+        damage: 0,
+        snapped: false,
+      },
+    ];
+    this.members = this.members.filter((item) => item.id !== original.id);
+    if (!createdMembers.some((item) => item.id === original.id) &&
+        !replacedMembers.some((item) => item.id === original.id)) {
+      replacedMembers.push(original);
+    }
+    this.members.push(...pieces);
+    createdMembers.push(...pieces);
+    created.push(splitJoint.id);
+    this.joints.push(splitJoint);
+    return splitJoint;
   }
 
   private costRate(kind: MaterialKind): number {
@@ -700,8 +927,19 @@ export class CartGame {
     return standard;
   }
 
-  private placeMember(from: Point, to: Point): void {
-    if (Math.hypot(to.x - from.x, to.y - from.y) < 24) return;
+  private placeMember(from: Point, to: Point, allowNewEndpoint = false): void {
+    const validFrom = this.connectionPoint(from);
+    const connectedEnd = this.connectionPoint(to);
+    const validTo = connectedEnd ?? (allowNewEndpoint && this.isInBuildArea(to) ? to : undefined);
+    if (!validFrom || !validTo || !this.isInBuildArea(validFrom) || !this.isInBuildArea(validTo)) {
+      this.notify("MEMBERS MUST CONNECT TO TWO VALID STRUCTURAL POINTS");
+      this.foley.play("tap");
+      return;
+    }
+    if (Math.hypot(validTo.x - validFrom.x, validTo.y - validFrom.y) < 12) {
+      this.notify("CONNECTIONS ARE TOO CLOSE FOR A MEMBER");
+      return;
+    }
     if (this.tool === "pin" || this.tool === "gusset" || this.tool === "delete") return;
     const materialKind = this.tool as MaterialKind;
     if (this.sector.restrictedMaterials && this.sector.restrictedMaterials.length > 0 &&
@@ -711,7 +949,7 @@ export class CartGame {
       return;
     }
     const material = MATERIALS[materialKind];
-    const draftLength = Math.hypot(to.x - from.x, to.y - from.y);
+    const draftLength = Math.hypot(validTo.x - validFrom.x, validTo.y - validFrom.y);
     if (!material.deck && draftLength > material.maxLength) {
       this.notify(`OVER-LENGTH: ${material.label.toUpperCase()} LIMIT ${material.maxLength}`);
       this.foley.play("tap");
@@ -721,20 +959,50 @@ export class CartGame {
     const createdJoints: number[] = [];
     const addedMembers: Member[] = [];
     const replacedMembers: Member[] = [];
-    const start = this.findOrAddJoint(this.snapPoint(from), createdJoints, addedMembers, replacedMembers);
-    const end = this.findOrAddJoint(this.snapPoint(to), createdJoints, addedMembers, replacedMembers);
-    if (start.id === end.id) {
+    const start = this.findOrAddJoint(validFrom, createdJoints, addedMembers, replacedMembers);
+    let end = connectedEnd
+      ? this.findOrAddJoint(validTo, createdJoints, addedMembers, replacedMembers)
+      : undefined;
+    if (!end && allowNewEndpoint) {
+      end = {
+        id: this.nextJointId++,
+        x: validTo.x,
+        y: validTo.y,
+        fixed: false,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      };
+      this.joints.push(end);
+      createdJoints.push(end.id);
+    }
+    if (!start || !end || start.id === end.id) {
       this.rollbackPlacement(createdJoints, addedMembers, replacedMembers);
+      this.notify("MEMBER ENDPOINT IS NO LONGER A VALID CONNECTION");
       return;
     }
     const dx = end.x - start.x;
     const dy = end.y - start.y;
     const length = Math.hypot(dx, dy);
-    const segmentCount = material.deck ? Math.max(1, Math.ceil(length / 82)) : 1;
+    const segmentCount = material.deck ? Math.max(1, Math.ceil(length / Math.min(82, material.maxLength))) : 1;
     const points: Joint[] = [start];
     for (let i = 1; i < segmentCount; i++) {
-      const point = this.snapPoint({ x: start.x + dx * i / segmentCount, y: start.y + dy * i / segmentCount });
-      points.push(this.findOrAddJoint(point, createdJoints, addedMembers, replacedMembers));
+      const joint: Joint = {
+        id: this.nextJointId++,
+        x: start.x + dx * i / segmentCount,
+        y: start.y + dy * i / segmentCount,
+        fixed: false,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      };
+      this.joints.push(joint);
+      createdJoints.push(joint.id);
+      points.push(joint);
     }
     points.push(end);
     const placedMembers: Member[] = [];
@@ -816,21 +1084,15 @@ export class CartGame {
   }
 
   private placePin(point: Point): void {
-    if (this.sector.allowedPins?.length) {
-      const allowed = this.sector.allowedPins.some((pin) =>
-        Math.hypot(pin.x - point.x, pin.y - point.y) < 28,
-      );
-      if (!allowed) {
-        this.notify("PIN NOT ALLOWED HERE — USE A MARKED MOUNTING POINT");
-        return;
-      }
-    }
-    if (this.joints.some((joint) => joint.fixed && Math.hypot(joint.x - point.x, joint.y - point.y) < 26)) {
-      this.notify("ANCHOR ALREADY SET");
+    const mountingPoint = this.sector.allowedPins
+      ?.map((pin) => ({ x: pin.x, y: this.bridgeY + pin.y }))
+      .find((pin) => Math.hypot(pin.x - point.x, pin.y - point.y) <= 24);
+    if (!mountingPoint || !this.isInBuildArea(mountingPoint)) {
+      this.notify("ANCHOR PINS ARE ONLY ALLOWED AT MARKED LEVEL MOUNTS");
       return;
     }
-    if (point.x > this.leftBank - 20 && point.x < this.rightBank + 20) {
-      this.notify("PINS MUST BITE INTO A BANK");
+    if (this.joints.some((joint) => joint.fixed && Math.hypot(joint.x - mountingPoint.x, joint.y - mountingPoint.y) < 26)) {
+      this.notify("ANCHOR ALREADY SET");
       return;
     }
     const pinCost = PIN_COST;
@@ -841,7 +1103,7 @@ export class CartGame {
     const beforeSnapshot = this.makeSnapshot();
     const pin: Joint = {
       id: this.nextJointId++,
-      ...this.snapPoint(point),
+      ...mountingPoint,
       fixed: true,
       vx: 0,
       vy: 0,
@@ -952,55 +1214,52 @@ export class CartGame {
       this.notify("CONNECT BOTH BANKS WITH A CONTINUOUS DECK");
       return;
     }
+    if (!this.cargo) {
+      throw new Error("Vehicle must be initialized before the bridge simulation starts.");
+    }
+    this.trialSnapshot = {
+      joints: this.joints.map((joint) => ({ ...joint })),
+      members: this.members.map((member) => ({ ...member })),
+    };
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
     this.mode = "test";
     this.screen = "builder";
     this.elapsed = 0;
     this.physicsAccumulator = 0;
-    this.cargo = {
-      x: this.leftBank + 3,
-      y: this.bridgeY + 7,
-      vy: 0,
-      grounded: true,
-      speed: this.sector.cart === "scout" ? 92 : this.sector.cart === "ram" ? 65 : 78,
-      load: this.sector.load,
-      kind: this.sector.cart,
-      stopped: false,
-      angle: 0,
-      suspension: 0,
-    };
+    this.cargo.active = true;
+    this.cargo.stopped = false;
+    this.cargo.vx = 0;
+    this.cargo.vy = 0;
     this.platform.gameplay(true);
     this.foley.play("stamp");
     this.notify(`${this.cargoLabel} RELEASED`);
   }
 
   private setDraft(): void {
+    if (this.trialSnapshot) this.restoreTrial();
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
     this.mode = "draft";
     this.platform.gameplay(false);
-    if (this.cargo) this.cargo.stopped = true;
+    this.resetVehicle();
   }
 
   private resetTrial(): void {
-    for (const joint of this.joints) {
-      if (joint.id === 1) {
-        joint.x = this.leftBank;
-        joint.y = this.bridgeY;
-      } else if (joint.id === 2) {
-        joint.x = this.rightBank;
-        joint.y = this.bridgeY;
-      }
-      joint.vx = 0;
-      joint.vy = 0;
-      joint.fracture = 0;
-    }
-    for (const member of this.members) {
-      member.snapped = false;
-      member.damage = 0;
-      member.stress = 0;
-    }
-    this.cargo = undefined;
+    if (this.trialSnapshot) this.restoreTrial();
+    this.memberMenu = undefined;
+    this.selectedMemberId = undefined;
     this.mode = "draft";
     this.platform.gameplay(false);
+    this.resetVehicle();
     this.notify("TRIAL RESET — MEMBERS RESTORED");
+  }
+
+  private restoreTrial(): void {
+    if (!this.trialSnapshot) return;
+    this.joints = this.trialSnapshot.joints.map((joint) => ({ ...joint }));
+    this.members = this.trialSnapshot.members.map((member) => ({ ...member }));
+    this.trialSnapshot = undefined;
   }
 
   private useRepair(): void {
