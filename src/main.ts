@@ -116,6 +116,7 @@ canvas.addEventListener("contextmenu", (event) => event.preventDefault());
 window.addEventListener("keydown", (event) => {
   if (event.repeat) return;
   const shortcuts: Record<string, string> = {
+    r: "tool:road",
     d: "tool:deck",
     s: "tool:strut",
     c: "tool:cable",

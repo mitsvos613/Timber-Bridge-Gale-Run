@@ -30,7 +30,48 @@ export interface BridgeBounds {
   left: number;
   right: number;
   groundY: number;
-  platformY: number;
+  leftPlatformY: number;
+  rightPlatformY: number;
+  leftOuterY: number;
+  rightOuterY: number;
+}
+
+function getDeckSupportXs(joints: Joint[], members: Member[], bounds: BridgeBounds): number[] {
+  const liveMembers = members.filter((member) => !member.snapped);
+  const deckJointIds = new Set<number>();
+  for (const member of liveMembers) {
+    if (!MATERIALS[member.kind].vehicleSurface) continue;
+    deckJointIds.add(member.a);
+    deckJointIds.add(member.b);
+  }
+
+  const structuralMembers = liveMembers.filter((member) => !MATERIALS[member.kind].vehicleSurface);
+  const anchoredJointIds = new Set(joints.filter((joint) => joint.fixed).map((joint) => joint.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const member of structuralMembers) {
+      if (anchoredJointIds.has(member.a) && !anchoredJointIds.has(member.b)) {
+        anchoredJointIds.add(member.b);
+        changed = true;
+      } else if (anchoredJointIds.has(member.b) && !anchoredJointIds.has(member.a)) {
+        anchoredJointIds.add(member.a);
+        changed = true;
+      }
+    }
+  }
+
+  const supports = new Set<number>([bounds.left, bounds.right]);
+  const byId = new Map(joints.map((joint) => [joint.id, joint]));
+  for (const joint of joints) {
+    if (joint.fixed && deckJointIds.has(joint.id)) supports.add(joint.x);
+  }
+  for (const member of structuralMembers) {
+    if (!anchoredJointIds.has(member.a) || !anchoredJointIds.has(member.b)) continue;
+    if (deckJointIds.has(member.a)) supports.add(byId.get(member.a)!.x);
+    if (deckJointIds.has(member.b)) supports.add(byId.get(member.b)!.x);
+  }
+  return [...supports].sort((a, b) => a - b);
 }
 
 export function stepBridge(
@@ -49,7 +90,8 @@ export function stepBridge(
   const gravity = 9.81;
   const substeps = Math.min(8, Math.max(1, Math.ceil(dt * 120)));
   const h = dt / substeps;
-  const cargoMass = cargo.load * 8.15 * (cargo.kind === "ram" ? 1.12 : cargo.kind === "scout" ? 0.72 : 1);
+  const vehicleMassScale: Record<CartKind, number> = { scout: 0.68, cart: 1, keg: 1.12, ram: 1.24 };
+  const cargoMass = cargo.load * 8.15 * vehicleMassScale[cargo.kind];
   const wheelRadius = 7.5;
   const wheelOffsets = [-19, 19];
 
@@ -66,9 +108,9 @@ export function stepBridge(
       masses.set(a.id, masses.get(a.id)! + member.weight * 0.05);
       masses.set(b.id, masses.get(b.id)! + member.weight * 0.05);
       const material = MATERIALS[member.kind];
-      if (!material.deck) continue;
-      deckNeighbors.set(a.id, [...(deckNeighbors.get(a.id) ?? []), { joint: b, stiffness: material.spring }]);
-      deckNeighbors.set(b.id, [...(deckNeighbors.get(b.id) ?? []), { joint: a, stiffness: material.spring }]);
+      if (!material.vehicleSurface || material.bendingStiffness === undefined) continue;
+      deckNeighbors.set(a.id, [...(deckNeighbors.get(a.id) ?? []), { joint: b, stiffness: material.bendingStiffness }]);
+      deckNeighbors.set(b.id, [...(deckNeighbors.get(b.id) ?? []), { joint: a, stiffness: material.bendingStiffness }]);
     }
 
     const wheelContacts: Array<{
@@ -79,10 +121,11 @@ export function stepBridge(
       b?: Joint;
       fraction: number;
     }> = [];
+    const deckSupportXs = getDeckSupportXs(joints, members, bounds);
     for (const offset of wheelOffsets) {
       const wheelX = cargo.x + offset;
       const candidates = members
-        .filter((member) => MATERIALS[member.kind].deck && !member.snapped)
+        .filter((member) => MATERIALS[member.kind].vehicleSurface && !member.snapped)
         .map((member) => ({ member, a: byId.get(member.a), b: byId.get(member.b) }))
         .filter((segment): segment is { member: Member; a: Joint; b: Joint } =>
           Boolean(segment.a && segment.b && Math.abs(segment.b.x - segment.a.x) > 1 &&
@@ -102,8 +145,14 @@ export function stepBridge(
       const deck = candidates[0];
       if (deck) {
         wheelContacts.push({ wheelX, targetY: deck.targetY, member: deck.member, a: deck.a, b: deck.b, fraction: deck.fraction });
-      } else if (wheelX <= left || wheelX >= right) {
-        wheelContacts.push({ wheelX, targetY: bounds.platformY - wheelRadius, fraction: 0 });
+      } else if (wheelX <= left) {
+        const rampFraction = Math.max(0, Math.min(1, wheelX / Math.max(1, left)));
+        const surfaceY = bounds.leftOuterY + (bounds.leftPlatformY - bounds.leftOuterY) * rampFraction;
+        wheelContacts.push({ wheelX, targetY: surfaceY - wheelRadius, fraction: 0 });
+      } else if (wheelX >= right) {
+        const rampFraction = Math.max(0, Math.min(1, (wheelX - right) / Math.max(1, 1000 - right)));
+        const surfaceY = bounds.rightPlatformY + (bounds.rightOuterY - bounds.rightPlatformY) * rampFraction;
+        wheelContacts.push({ wheelX, targetY: surfaceY - wheelRadius, fraction: 0 });
       }
     }
 
@@ -206,7 +255,7 @@ export function stepBridge(
 
       let tensileCapacity = material.tensionLimit + strengthBonus;
       let compressiveCapacity = material.compressionLimit > 0
-        ? material.compressionLimit * Math.min(1, (82 / length) ** 2) + strengthBonus
+        ? material.compressionLimit * Math.min(1, (material.maxLength / length) ** 2) + strengthBonus
         : 0;
       if (member.kind === "cable" || member.kind === "twinCable") tensileCapacity += cableBonus;
       if (sector.hazard === "rot" && material.deck && member.kind === "deck") {
@@ -223,13 +272,21 @@ export function stepBridge(
       const axialRatio = axial < 0
         ? compressiveCapacity > 0 ? Math.abs(axial) / compressiveCapacity : 0
         : Math.abs(axial) / Math.max(1, tensileCapacity);
-      const bendingDemand = material.deck && memberContactLoads.has(member.id)
-        ? memberContactLoads.get(member.id)! * member.rest / 100 * 0.75
-        : 0;
-      const bendingCapacity = Math.max(1, Math.min(material.tensionLimit, material.compressionLimit || material.tensionLimit));
+      let bendingDemand = 0;
+      if (material.deck && memberContactLoads.has(member.id)) {
+        const midpoint = (a.x + b.x) / 2;
+        let supportLeft = left;
+        let supportRight = right;
+        for (const supportX of deckSupportXs) {
+          if (supportX <= midpoint && supportX > supportLeft) supportLeft = supportX;
+          if (supportX > midpoint && supportX < supportRight) supportRight = supportX;
+        }
+        bendingDemand = memberContactLoads.get(member.id)! * (supportRight - supportLeft) / 100 * 1.5;
+      }
+      const bendingCapacity = Math.max(1, material.bendingLimit);
       member.stress = Math.min(3, Math.max(axialRatio, bendingDemand / bendingCapacity));
       if (member.stress > 1) {
-        member.damage += h * (0.55 + (member.stress - 1) * 2);
+        member.damage += h * (0.55 + (member.stress - 1) * 2) * material.damageMultiplier;
         if (member.damage >= 1) {
           member.snapped = true;
           result.snapped.push(member);
@@ -266,8 +323,8 @@ export function stepBridge(
       const connectedStress = members
         .filter((member) => !member.snapped && (member.a === joint.id || member.b === joint.id))
         .reduce((sum, member) => sum + member.stress, 0);
-      const jointLimit = joint.gusset ? 4.1 : 2.7;
-      joint.fracture += Math.max(0, connectedStress - jointLimit) * h * (joint.gusset ? 0.3 : 0.48);
+      const jointLimit = joint.gusset ? 4.8 : 2.7;
+      joint.fracture += Math.max(0, connectedStress - jointLimit) * h * (joint.gusset ? 0.26 : 0.48);
       if (joint.fracture >= 1) {
         result.fractured.push(joint);
         for (const member of members) {
@@ -319,7 +376,7 @@ export function stepBridge(
 export function bridgeHasContinuousDeck(members: Member[], joints: Joint[], bounds: BridgeBounds): boolean {
   const byId = new Map(joints.map((joint) => [joint.id, joint]));
   const segments = members
-    .filter((member) => MATERIALS[member.kind].deck && !member.snapped)
+    .filter((member) => MATERIALS[member.kind].vehicleSurface && !member.snapped)
     .map((member) => ({ a: byId.get(member.a), b: byId.get(member.b) }))
     .filter((segment): segment is { a: Joint; b: Joint } => Boolean(segment.a && segment.b))
     .sort((one, two) => Math.min(one.a.x, one.b.x) - Math.min(two.a.x, two.b.x));

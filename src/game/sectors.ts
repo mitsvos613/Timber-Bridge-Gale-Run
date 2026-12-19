@@ -13,7 +13,7 @@ export const SECTORS: Sector[] = [
   { name: "Valley Crown", subtitle: "Your first true span must carry the whole convoy.", world: "Green Valley", difficulty: 3, mechanic: "Graduation test", budget: 980, par: 640, cart: "keg", load: 1.55, reward: 40, span: 420, piers: [0.5], terrain: "arch" },
   { name: "Iron Convoy", subtitle: "Make room for a siege ram.", world: "Rugged Canyons", difficulty: 2, mechanic: "Heavy cargo", budget: 900, par: 600, cart: "ram", load: 1.8, reward: 34, span: 360, terrain: "foundry" },
   { name: "Thermal Chimney", subtitle: "Hot stone takes the temper from iron.", world: "Rugged Canyons", difficulty: 3, mechanic: "Heat-weakened cables", budget: 890, par: 590, cart: "keg", load: 1.55, reward: 36, span: 340, hazard: "heat", terrain: "foundry" },
-  { name: "Shear Gorge", subtitle: "Offset banks punish lazy geometry.", world: "Rugged Canyons", difficulty: 3, mechanic: "Offset banks", budget: 990, par: 650, cart: "ram", load: 1.75, reward: 42, span: 385, hazard: "shear", terrain: "basalt" },
+  { name: "Shear Gorge", subtitle: "Offset banks punish lazy geometry.", world: "Rugged Canyons", difficulty: 3, mechanic: "Offset banks", budget: 990, par: 650, cart: "ram", load: 1.75, reward: 42, span: 385, bankHeights: [16, 0], hazard: "shear", terrain: "basalt" },
   { name: "Basalt Belt", subtitle: "Steep walls demand long compression members.", world: "Rugged Canyons", difficulty: 3, mechanic: "Long steel", budget: 1080, par: 710, cart: "cart", load: 1.65, reward: 44, span: 405, terrain: "basalt" },
   { name: "Twin-Pier Basin", subtitle: "Stone piers divide the basin into measured bays.", world: "Rugged Canyons", difficulty: 3, mechanic: "Two piers", budget: 1060, par: 700, cart: "scout", load: 1.25, reward: 48, span: 410, piers: [0.34, 0.67], terrain: "slate" },
   { name: "Shattered Aqueduct", subtitle: "A broken watercourse leaves no easy middle footing.", world: "Rugged Canyons", difficulty: 3, mechanic: "Uneven supports", budget: 1190, par: 790, cart: "keg", load: 1.8, reward: 54, span: 435, hazard: "shear", terrain: "aqueduct" },
@@ -35,7 +35,7 @@ export const SECTORS: Sector[] = [
   { name: "Glacier Foot", subtitle: "Short piers and long tension lines share the river.", world: "Mountain Storms", difficulty: 3, mechanic: "Cold cable", budget: 1320, par: 880, cart: "cart", load: 1.75, reward: 58, span: 430, piers: [0.38, 0.62], terrain: "aqueduct" },
   { name: "Avalanche Gap", subtitle: "Build low while keeping the deck clear of debris.", world: "Mountain Storms", difficulty: 4, mechanic: "Low clearance", budget: 1380, par: 930, cart: "keg", load: 2, reward: 64, span: 450, hazard: "shear", terrain: "quarry" },
   { name: "Windbreak", subtitle: "Brace against a load that changes sideways.", world: "Mountain Storms", difficulty: 4, mechanic: "Side loads", budget: 1420, par: 960, cart: "ram", load: 2.15, reward: 66, span: 455, piers: [0.28, 0.72], terrain: "basalt" },
-  { name: "Cloud Shelf", subtitle: "Uneven banks leave only the middle for support.", world: "Mountain Storms", difficulty: 4, mechanic: "Offset support", budget: 1460, par: 990, cart: "scout", load: 1.85, reward: 68, span: 465, hazard: "rot", piers: [0.5], terrain: "slate" },
+  { name: "Cloud Shelf", subtitle: "Uneven banks leave only the middle for support.", world: "Mountain Storms", difficulty: 4, mechanic: "Offset support", budget: 1460, par: 990, cart: "scout", load: 1.85, reward: 68, span: 465, bankHeights: [0, -14], hazard: "rot", piers: [0.5], terrain: "slate" },
   { name: "Thunder Bridge", subtitle: "A violent storm tests every compression chord.", world: "Mountain Storms", difficulty: 4, mechanic: "Storm gust", budget: 1520, par: 1030, cart: "ram", load: 2.3, reward: 72, span: 470, hazard: "shear", terrain: "arch" },
   { name: "Snowline Truss", subtitle: "Keep weight low above a deep and narrow notch.", world: "Mountain Storms", difficulty: 4, mechanic: "Light structure", budget: 1550, par: 1050, cart: "keg", load: 2.05, reward: 74, span: 475, piers: [0.33, 0.67], terrain: "slate" },
   { name: "Rime Arch", subtitle: "Combine a cold arch with hanging tension members.", world: "Mountain Storms", difficulty: 5, mechanic: "Arch and cables", budget: 1620, par: 1120, cart: "ram", load: 2.45, reward: 80, span: 480, hazard: "quarry", terrain: "arch" },
@@ -53,27 +53,74 @@ export const SECTORS: Sector[] = [
   { name: "The Galeworks Crown", subtitle: "Build a bridge worthy of the final engineering medal.", world: "Grand Engineering", difficulty: 5, mechanic: "Campaign final", budget: 2200, par: 1520, cart: "ram", load: 3.2, reward: 125, span: 510, hazard: "quarry", piers: [0.18, 0.36, 0.64, 0.82], terrain: "arch" },
 ];
 
+const terrainProfiles: NonNullable<Sector["profile"]>[] = [
+  "river-gorge",
+  "v-canyon",
+  "terraces",
+  "island-pier",
+  "overhead",
+  "inverted-arch",
+  "suspension",
+  "waterfall",
+  "forest-ridge",
+  "rock-reef",
+];
+
+const convoyManifests: Record<number, NonNullable<Sector["manifest"]>> = {
+  4: [{ cart: "scout", load: 0.8 }, { cart: "cart", load: 1.05 }],
+  9: [{ cart: "cart", load: 1.05 }, { cart: "keg", load: 1.5 }],
+  14: [{ cart: "scout", load: 0.9 }, { cart: "ram", load: 1.6 }],
+  19: [{ cart: "cart", load: 1.1 }, { cart: "ram", load: 1.9 }],
+  24: [{ cart: "scout", load: 0.9 }, { cart: "cart", load: 1.3 }, { cart: "ram", load: 1.8 }],
+  29: [{ cart: "keg", load: 1.6 }, { cart: "ram", load: 2.2 }],
+  34: [{ cart: "scout", load: 1.05 }, { cart: "cart", load: 1.55 }, { cart: "ram", load: 2.15 }],
+  39: [{ cart: "cart", load: 1.4 }, { cart: "ram", load: 2.4 }],
+  44: [{ cart: "keg", load: 1.8 }, { cart: "ram", load: 2.55 }],
+  49: [{ cart: "scout", load: 1.2 }, { cart: "cart", load: 1.9 }, { cart: "ram", load: 2.8 }],
+};
+
+SECTORS.forEach((sector, index) => {
+  const profileIndex = index % terrainProfiles.length;
+  sector.profile = terrainProfiles[profileIndex];
+  if (profileIndex === 3 && !sector.piers) sector.piers = [0.5];
+  if (profileIndex === 9 && !sector.piers) sector.piers = [0.42, 0.58];
+  if (profileIndex === 4) sector.clearanceY = -96 - (Math.floor(index / 10) % 2) * 12;
+  if (profileIndex === 5) sector.anchorPockets = [{ fraction: 0.22, offsetY: -92 }, { fraction: 0.78, offsetY: -92 }];
+  if (profileIndex === 6) sector.anchorPockets = [{ fraction: 0.16, offsetY: -112 }, { fraction: 0.84, offsetY: -112 }];
+  const manifest = convoyManifests[index];
+  if (manifest) {
+    sector.manifest = manifest;
+    sector.cart = manifest[0]!.cart;
+    sector.load = manifest[0]!.load;
+  }
+});
+
 export interface MaterialSpec {
   label: string;
   costPer100: number;
   weightPerUnit: number;
   tensionLimit: number;
   compressionLimit: number;
+  bendingLimit: number;
+  damageMultiplier: number;
   maxLength: number;
   spring: number;
+  bendingStiffness?: number;
   deck: boolean;
+  vehicleSurface: boolean;
 }
 
 export const MATERIALS: Record<MaterialKind, MaterialSpec> = {
-  deck: { label: "Timber beam", costPer100: 30, weightPerUnit: 0.12, tensionLimit: 95, compressionLimit: 76, maxLength: 112, spring: 3.8, deck: true },
-  reinforced: { label: "Reinforced oak", costPer100: 48, weightPerUnit: 0.2, tensionLimit: 158, compressionLimit: 142, maxLength: 126, spring: 5.2, deck: true },
-  strut: { label: "Steel strut", costPer100: 36, weightPerUnit: 0.16, tensionLimit: 132, compressionLimit: 190, maxLength: 172, spring: 5.1, deck: false },
-  cable: { label: "Tension cable", costPer100: 22, weightPerUnit: 0.075, tensionLimit: 108, compressionLimit: 0, maxLength: 260, spring: 3.7, deck: false },
-  twinCable: { label: "Twin-strand rope", costPer100: 39, weightPerUnit: 0.12, tensionLimit: 184, compressionLimit: 0, maxLength: 310, spring: 5.3, deck: false },
+  road: { label: "Road block", costPer100: 40, weightPerUnit: 0.18, tensionLimit: 130, compressionLimit: 100, bendingLimit: 60, damageMultiplier: 1, maxLength: 82, spring: 9, bendingStiffness: 24, deck: true, vehicleSurface: true },
+  deck: { label: "Timber beam", costPer100: 22, weightPerUnit: 0.09, tensionLimit: 72, compressionLimit: 52, bendingLimit: 52, damageMultiplier: 1, maxLength: 112, spring: 3, deck: true, vehicleSurface: false },
+  reinforced: { label: "Reinforced oak", costPer100: 52, weightPerUnit: 0.19, tensionLimit: 165, compressionLimit: 158, bendingLimit: 158, damageMultiplier: 1, maxLength: 126, spring: 7.2, deck: true, vehicleSurface: false },
+  strut: { label: "Steel strut", costPer100: 42, weightPerUnit: 0.14, tensionLimit: 140, compressionLimit: 260, bendingLimit: 140, damageMultiplier: 1, maxLength: 172, spring: 6, deck: false, vehicleSurface: false },
+  cable: { label: "Tension cable", costPer100: 20, weightPerUnit: 0.055, tensionLimit: 165, compressionLimit: 0, bendingLimit: 165, damageMultiplier: 1, maxLength: 260, spring: 4.2, deck: false, vehicleSurface: false },
+  twinCable: { label: "Twin-strand rope", costPer100: 38, weightPerUnit: 0.1, tensionLimit: 230, compressionLimit: 0, bendingLimit: 230, damageMultiplier: 1, maxLength: 310, spring: 5.6, deck: false, vehicleSurface: false },
 };
 
-export const PIN_COST = 42;
-export const GUSSET_COST = 26;
+export const PIN_COST = 50;
+export const GUSSET_COST = 40;
 
 export const UPGRADE_COSTS = {
   economy: 70,

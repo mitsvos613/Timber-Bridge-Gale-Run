@@ -1,9 +1,15 @@
-export type MaterialKind = "deck" | "reinforced" | "strut" | "cable" | "twinCable";
+export type MaterialKind = "road" | "deck" | "reinforced" | "strut" | "cable" | "twinCable";
 export type ToolKind = MaterialKind | "pin" | "gusset" | "delete";
 export type GameMode = "draft" | "test";
 export type Screen = "title" | "levels" | "builder" | "shop" | "result" | "gauntlet";
 export type CartKind = "cart" | "keg" | "ram" | "scout";
 export type TerrainKind = "slate" | "basalt" | "quarry" | "foundry" | "aqueduct" | "arch";
+export type TerrainProfile = "river-gorge" | "v-canyon" | "terraces" | "island-pier" | "overhead" | "inverted-arch" | "suspension" | "waterfall" | "forest-ridge" | "rock-reef";
+
+export interface VehicleManifestEntry {
+  cart: CartKind;
+  load: number;
+}
 
 export interface Point {
   x: number;
@@ -47,8 +53,12 @@ export interface Sector {
   difficulty?: 1 | 2 | 3 | 4 | 5;
   mechanic?: string;
   terrain?: TerrainKind;
+  profile?: TerrainProfile;
   piers?: number[];
-  anchorY?: [number, number];
+  bankHeights?: [number, number];
+  anchorPockets?: Array<{ fraction: number; offsetY: number }>;
+  clearanceY?: number;
+  manifest?: VehicleManifestEntry[];
   allowedPins?: Array<{ x: number; y: number }>;
   restrictedMaterials?: MaterialKind[];
   objective?: string;
@@ -78,6 +88,16 @@ export interface Particle extends Point {
   life: number;
   color: string;
   size: number;
+}
+
+export interface BreakFragment extends Point {
+  kind: MaterialKind;
+  length: number;
+  angle: number;
+  vx: number;
+  vy: number;
+  spin: number;
+  life: number;
 }
 
 export interface Rect {

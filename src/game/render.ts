@@ -39,6 +39,7 @@ export class GameRenderer {
       ctx.restore();
       this.drawHeader(ctx, game, fontScale);
       this.drawDock(ctx, game, fontScale);
+      if (game.failureSequenceActive) this.drawFailureSequence(ctx, game, fontScale);
       if (game.screen === "result") this.drawResult(ctx, game, fontScale);
     }
     this.drawMessage(ctx, game, fontScale);
@@ -491,6 +492,7 @@ export class GameRenderer {
     this.drawGhostMember(ctx, game, ui);
     this.drawJoints(ctx, game);
     this.drawCargo(ctx, game);
+    this.drawDebris(ctx, game);
     this.drawParticles(ctx, game);
 
     ctx.fillStyle = "rgba(255, 237, 213, .78)";
@@ -509,6 +511,262 @@ export class GameRenderer {
     else if (world === "Industrial Frontier") this.drawIndustrialTerrain(ctx, game);
     else if (world === "Mountain Storms") this.drawSnowTerrain(ctx, game);
     else this.drawEngineeringTerrain(ctx, game);
+    this.drawLandformProfile(ctx, game);
+  }
+
+  private drawLandformProfile(ctx: Canvas, game: CartGame): void {
+    const { leftBank, rightBank, bridgeY, groundY } = game;
+    const center = (leftBank + rightBank) / 2;
+    const profile = game.sector.profile;
+    const palette = game.sector.world === "Mountain Storms"
+      ? ["#718C9C", "#D5E4E8"]
+      : game.sector.world === "Rugged Canyons"
+        ? ["#704537", "#C27B55"]
+        : game.sector.world === "Industrial Frontier"
+          ? ["#424C49", "#929C91"]
+          : game.sector.world === "Grand Engineering"
+            ? ["#74684F", "#C1B18A"]
+            : ["#38634B", "#8FBD70"];
+    if (profile !== "island-pier") {
+      ctx.save();
+      ctx.fillStyle = palette[0];
+      ctx.strokeStyle = palette[1];
+      ctx.lineWidth = 2;
+      for (const fraction of game.sector.piers ?? []) {
+        const x = leftBank + (rightBank - leftBank) * fraction;
+        const top = bridgeY + 70;
+        ctx.beginPath();
+        ctx.moveTo(x - 15, top);
+        ctx.lineTo(x + 15, top);
+        ctx.lineTo(x + 39, groundY + 160);
+        ctx.lineTo(x - 39, groundY + 160);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.globalAlpha = 0.38;
+        for (let band = top + 24; band < groundY + 145; band += 34) {
+            ctx.beginPath();
+            ctx.moveTo(x - 25, band);
+            ctx.lineTo(x + 25, band);
+            ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+    }
+    if (profile === "river-gorge") {
+      ctx.save();
+      ctx.strokeStyle = palette[1];
+      ctx.globalAlpha = 0.62;
+      ctx.lineWidth = 2;
+      for (let layer = 0; layer < 4; layer++) {
+        const y = groundY + 36 + layer * 24;
+        ctx.beginPath();
+        ctx.moveTo(leftBank - 20, y);
+        ctx.quadraticCurveTo(center, y + 22 + layer * 4, rightBank + 20, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (profile === "v-canyon") {
+      ctx.save();
+      ctx.fillStyle = palette[0];
+      ctx.beginPath();
+      ctx.moveTo(leftBank - 48, bridgeY + 22);
+      ctx.lineTo(center - 18, groundY + 46);
+      ctx.lineTo(center, groundY + 132);
+      ctx.lineTo(center + 18, groundY + 46);
+      ctx.lineTo(rightBank + 48, bridgeY + 22);
+      ctx.lineTo(rightBank + 36, groundY + 170);
+      ctx.lineTo(leftBank - 36, groundY + 170);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = palette[1];
+      ctx.globalAlpha = 0.65;
+      ctx.lineWidth = 2;
+      for (let band = 0; band < 5; band++) {
+        const y = groundY + 48 + band * 20;
+        ctx.beginPath();
+        ctx.moveTo(leftBank - 32 + band * 10, y);
+        ctx.lineTo(center, groundY + 120 + band * 2);
+        ctx.lineTo(rightBank + 32 - band * 10, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (profile === "terraces") {
+      ctx.save();
+      ctx.fillStyle = palette[0];
+      for (const side of [-1, 1]) {
+        for (let step = 0; step < 3; step++) {
+          const inset = step * 18;
+          const y = bridgeY + 34 + step * 34;
+          ctx.beginPath();
+          if (side < 0) {
+            ctx.moveTo(0, y);
+            ctx.lineTo(leftBank - 28 - inset, y);
+            ctx.lineTo(leftBank - 28 - inset, y + 18);
+            ctx.lineTo(leftBank - 48 - inset, y + 18);
+            ctx.lineTo(leftBank - 72 - inset, groundY + 145);
+            ctx.lineTo(0, groundY + 160);
+          } else {
+            ctx.moveTo(1000, y);
+            ctx.lineTo(rightBank + 28 + inset, y);
+            ctx.lineTo(rightBank + 28 + inset, y + 18);
+            ctx.lineTo(rightBank + 48 + inset, y + 18);
+            ctx.lineTo(rightBank + 72 + inset, groundY + 145);
+            ctx.lineTo(1000, groundY + 160);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.strokeStyle = palette[1];
+      ctx.globalAlpha = 0.7;
+      ctx.lineWidth = 2;
+      for (let tier = 0; tier < 3; tier++) {
+        const y = bridgeY + 50 + tier * 34;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(leftBank - 30 - tier * 18, y);
+        ctx.moveTo(rightBank + 30 + tier * 18, y);
+        ctx.lineTo(1000, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (profile === "island-pier") {
+      ctx.save();
+      ctx.fillStyle = palette[0];
+      for (const fraction of game.sector.piers ?? [0.5]) {
+        const x = leftBank + (rightBank - leftBank) * fraction;
+        const width = Math.max(50, (rightBank - leftBank) * 0.14);
+        ctx.beginPath();
+        ctx.moveTo(x - width, groundY + 160);
+        ctx.lineTo(x - width * 0.72, bridgeY + 112);
+        ctx.lineTo(x - width * 0.3, bridgeY + 76);
+        ctx.lineTo(x + width * 0.36, bridgeY + 72);
+        ctx.lineTo(x + width * 0.78, bridgeY + 112);
+        ctx.lineTo(x + width, groundY + 160);
+        ctx.closePath();
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (profile === "waterfall") {
+      ctx.save();
+      ctx.lineCap = "round";
+      for (const [fraction, drift] of [[0.2, 1], [0.8, -1]] as const) {
+        const x = leftBank + (rightBank - leftBank) * fraction;
+        ctx.strokeStyle = game.sector.world === "Mountain Storms" ? "#D5EAF0" : "#62C4B8";
+        ctx.globalAlpha = 0.78;
+        ctx.lineWidth = 17;
+        ctx.beginPath();
+        ctx.moveTo(x, bridgeY + 36);
+        ctx.bezierCurveTo(x + drift * 18, bridgeY + 90, x - drift * 14, groundY + 20, x + drift * 8, groundY + 82);
+        ctx.stroke();
+        ctx.globalAlpha = 0.72;
+        ctx.strokeStyle = "#E8F4D6";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x - 3, bridgeY + 48);
+        ctx.bezierCurveTo(x + drift * 8, bridgeY + 108, x - drift * 6, groundY + 16, x + drift * 7, groundY + 65);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (profile === "forest-ridge") {
+      ctx.save();
+      for (const x of [leftBank - 112, leftBank - 64, rightBank + 68, rightBank + 124]) {
+        const size = x < leftBank ? 35 + (x % 3) * 3 : 40 + (x % 4) * 2;
+        const baseY = bridgeY + 54;
+        ctx.fillStyle = palette[0];
+        ctx.fillRect(x - 4, baseY - 5, 8, 34);
+        for (let tier = 0; tier < 3; tier++) {
+          const tierY = baseY - 22 - tier * 20;
+          const halfWidth = size * (0.62 - tier * 0.12);
+          ctx.beginPath();
+          ctx.moveTo(x, tierY - 18);
+          ctx.lineTo(x - halfWidth, tierY + 10);
+          ctx.lineTo(x + halfWidth, tierY + 10);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    } else if (profile === "rock-reef") {
+      ctx.save();
+      for (const [fraction, width, peak] of [[0.28, 43, 82], [0.52, 56, 106], [0.76, 39, 72]] as const) {
+        const x = leftBank + (rightBank - leftBank) * fraction;
+        ctx.fillStyle = palette[0];
+        ctx.strokeStyle = palette[1];
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x - width, groundY + 160);
+        ctx.lineTo(x - width * 0.72, bridgeY + peak + 24);
+        ctx.lineTo(x - width * 0.2, bridgeY + peak);
+        ctx.lineTo(x + width * 0.46, bridgeY + peak + 9);
+        ctx.lineTo(x + width, groundY + 160);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.globalAlpha = 0.55;
+        ctx.beginPath();
+        ctx.moveTo(x - width * 0.54, bridgeY + peak + 34);
+        ctx.lineTo(x + width * 0.62, bridgeY + peak + 43);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+    } else if (profile === "overhead" && game.sector.clearanceY !== undefined) {
+      const ceilingY = bridgeY + game.sector.clearanceY;
+      ctx.save();
+      ctx.strokeStyle = "#E8B56E";
+      ctx.fillStyle = "rgba(40, 45, 40, .78)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(leftBank + 10, ceilingY - 24);
+      ctx.lineTo(leftBank + 42, ceilingY);
+      ctx.lineTo(rightBank - 42, ceilingY);
+      ctx.lineTo(rightBank - 10, ceilingY - 24);
+      ctx.stroke();
+      ctx.setLineDash([6, 5]);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(leftBank + 42, ceilingY + 10);
+      ctx.lineTo(rightBank - 42, ceilingY + 10);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#F2D28C";
+      this.text(ctx, "CLEARANCE LIMIT", center, ceilingY + 6, 8, 1, "#F2D28C", "bold", "center");
+      ctx.restore();
+    } else if (profile === "inverted-arch" || profile === "suspension") {
+      const pockets = game.sector.anchorPockets ?? [];
+      if (pockets.length >= 2) {
+        const first = pockets[0]!;
+        const last = pockets[pockets.length - 1]!;
+        const x1 = leftBank + (rightBank - leftBank) * first.fraction;
+        const x2 = leftBank + (rightBank - leftBank) * last.fraction;
+        const y1 = bridgeY + first.offsetY;
+        const y2 = bridgeY + last.offsetY;
+        ctx.save();
+        ctx.strokeStyle = palette[1];
+        ctx.globalAlpha = 0.82;
+        ctx.lineWidth = profile === "inverted-arch" ? 9 : 4;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.quadraticCurveTo(center, bridgeY - (profile === "inverted-arch" ? 148 : 126), x2, y2);
+        ctx.stroke();
+        if (profile === "suspension") {
+          ctx.lineWidth = 1.5;
+          for (let fraction = 0.25; fraction < 0.8; fraction += 0.18) {
+            const x = x1 + (x2 - x1) * fraction;
+            const t = (x - x1) / (x2 - x1);
+            const y = y1 + (y2 - y1) * t - 18 * Math.sin(Math.PI * t);
+            ctx.beginPath();
+            ctx.moveTo(x, y);
+            ctx.lineTo(x, bridgeY - 8);
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+    }
   }
 
   private drawGreenTerrain(ctx: Canvas, game: CartGame): void {
@@ -1002,96 +1260,79 @@ export class GameRenderer {
     this.drawEngineeringApproaches(ctx, game);
   }
 
+  private drawApproachSurfaces(
+    ctx: Canvas,
+    game: CartGame,
+    fill: string,
+    stroke: string,
+    lineWidth: number,
+    depth: number,
+    outerRise: number,
+  ): void {
+    ctx.fillStyle = fill;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    ctx.moveTo(0, game.leftPlatformY - outerRise);
+    ctx.lineTo(game.leftBank, game.leftPlatformY);
+    ctx.lineTo(game.leftBank, game.leftPlatformY + depth);
+    ctx.lineTo(0, game.leftPlatformY + depth - outerRise * 0.25);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(game.rightBank, game.rightPlatformY);
+    ctx.lineTo(1000, game.rightPlatformY - outerRise);
+    ctx.lineTo(1000, game.rightPlatformY + depth - outerRise * 0.25);
+    ctx.lineTo(game.rightBank, game.rightPlatformY + depth);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
   private drawGreenApproaches(ctx: Canvas, game: CartGame): void {
-    const y = game.bridgeY;
-    ctx.fillStyle = "#6DAA54";
-    ctx.strokeStyle = "#D8DFA1";
-    ctx.lineWidth = 2;
-    for (const side of [-1, 1]) {
-      ctx.beginPath();
-      if (side < 0) {
-        ctx.moveTo(0, y - 18);
-        ctx.lineTo(game.leftBank, y - 2);
-        ctx.lineTo(game.leftBank, y + 24);
-        ctx.lineTo(0, y + 28);
-      } else {
-        ctx.moveTo(game.rightBank, y - 2);
-        ctx.lineTo(1000, y - 18);
-        ctx.lineTo(1000, y + 28);
-        ctx.lineTo(game.rightBank, y + 24);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    }
+    this.drawApproachSurfaces(ctx, game, "#6DAA54", "#D8DFA1", 2, 30, 14);
     ctx.fillStyle = "#D8DFA1";
     for (let i = 0; i < 16; i++) {
       const x = i < 8 ? 20 + i * 42 : game.rightBank + 24 + (i - 8) * 42;
-      const base = y - 8 + Math.sin(i * 1.7) * 5;
+      const surfaceY = i < 8 ? game.leftPlatformY : game.rightPlatformY;
+      const base = surfaceY - 5 + Math.sin(i * 1.7) * 3;
       ctx.beginPath();
       ctx.moveTo(x - 5, base);
-      ctx.lineTo(x - 1, base - 12);
+      ctx.lineTo(x - 1, base - 9);
       ctx.lineTo(x + 4, base);
       ctx.fill();
     }
   }
 
   private drawCanyonApproaches(ctx: Canvas, game: CartGame): void {
-    const y = game.bridgeY;
-    ctx.fillStyle = "#9A5B43";
-    ctx.strokeStyle = "#D89B68";
-    ctx.lineWidth = 2;
-    ctx.fillRect(0, y - 12, game.leftBank, 38);
-    ctx.fillRect(game.rightBank, y - 12, 1000 - game.rightBank, 38);
-    ctx.strokeRect(0, y - 12, game.leftBank, 38);
-    ctx.strokeRect(game.rightBank, y - 12, 1000 - game.rightBank, 38);
+    this.drawApproachSurfaces(ctx, game, "#9A5B43", "#D89B68", 2, 38, 14);
   }
 
   private drawIndustrialApproaches(ctx: Canvas, game: CartGame): void {
-    const y = game.bridgeY;
-    ctx.fillStyle = "#59635F";
-    ctx.strokeStyle = "#B3BCB4";
-    ctx.lineWidth = 3;
-    ctx.fillRect(0, y - 14, game.leftBank, 34);
-    ctx.fillRect(game.rightBank, y - 14, 1000 - game.rightBank, 34);
-    ctx.strokeRect(0, y - 14, game.leftBank, 34);
-    ctx.strokeRect(game.rightBank, y - 14, 1000 - game.rightBank, 34);
+    this.drawApproachSurfaces(ctx, game, "#59635F", "#B3BCB4", 3, 34, 14);
     ctx.strokeStyle = "#D0B66F";
     ctx.lineWidth = 2;
     for (let x = 18; x < game.leftBank; x += 36) {
       ctx.beginPath();
-      ctx.moveTo(x, y - 14);
-      ctx.lineTo(x + 18, y + 20);
+      ctx.moveTo(x, game.leftPlatformY - 14);
+      ctx.lineTo(x + 18, game.leftPlatformY + 20);
       ctx.stroke();
     }
   }
 
   private drawSnowApproaches(ctx: Canvas, game: CartGame): void {
-    const y = game.bridgeY;
-    ctx.fillStyle = "#A7B9C2";
-    ctx.strokeStyle = "#EFF7F7";
-    ctx.lineWidth = 3;
-    ctx.fillRect(0, y - 16, game.leftBank, 36);
-    ctx.fillRect(game.rightBank, y - 16, 1000 - game.rightBank, 36);
-    ctx.strokeRect(0, y - 16, game.leftBank, 36);
-    ctx.strokeRect(game.rightBank, y - 16, 1000 - game.rightBank, 36);
+    this.drawApproachSurfaces(ctx, game, "#A7B9C2", "#EFF7F7", 3, 36, 14);
   }
 
   private drawEngineeringApproaches(ctx: Canvas, game: CartGame): void {
-    const y = game.bridgeY;
-    ctx.fillStyle = "#A89A78";
-    ctx.strokeStyle = "#DED1A6";
-    ctx.lineWidth = 3;
-    ctx.fillRect(0, y - 14, game.leftBank, 34);
-    ctx.fillRect(game.rightBank, y - 14, 1000 - game.rightBank, 34);
-    ctx.strokeRect(0, y - 14, game.leftBank, 34);
-    ctx.strokeRect(game.rightBank, y - 14, 1000 - game.rightBank, 34);
+    this.drawApproachSurfaces(ctx, game, "#A89A78", "#DED1A6", 3, 34, 14);
     ctx.strokeStyle = "#786C53";
     ctx.lineWidth = 1;
     for (let x = 20; x < game.leftBank; x += 44) {
       ctx.beginPath();
-      ctx.moveTo(x, y - 14);
-      ctx.lineTo(x, y + 20);
+      ctx.moveTo(x, game.leftPlatformY - 14);
+      ctx.lineTo(x, game.leftPlatformY + 20);
       ctx.stroke();
     }
   }
@@ -1148,21 +1389,12 @@ export class GameRenderer {
       const a = joints.get(member.a);
       const b = joints.get(member.b);
       if (!a || !b) continue;
-      if (member.snapped) {
-        ctx.save();
-        ctx.setLineDash([6, 6]);
-        ctx.strokeStyle = crimson;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-        ctx.restore();
-        continue;
-      }
+      if (member.snapped) continue;
       const ratio = member.stress;
       const tint = ratio > 0.82 ? crimson : ratio > 0.55 ? amber : "";
-      if (member.kind === "cable" || member.kind === "twinCable") {
+      if (member.kind === "road") {
+        this.drawRoadBlock(ctx, a, b);
+      } else if (member.kind === "cable" || member.kind === "twinCable") {
         ctx.strokeStyle = member.kind === "twinCable" ? "#B98242" : "#4D7771";
         ctx.lineWidth = member.kind === "twinCable" ? 6 : 3.5;
         ctx.beginPath();
@@ -1210,12 +1442,13 @@ export class GameRenderer {
     ctx.save();
     const material = game.tool === "pin" || game.tool === "gusset" || game.tool === "delete" ? undefined : MATERIALS[game.tool];
     const length = Math.hypot(end.x - start.x, end.y - start.y);
+    const estimatedCost = material ? game.estimateMemberCost(game.tool as MaterialKind, length) : undefined;
     const angle = Math.round(Math.atan2(end.y - start.y, end.x - start.x) * 180 / Math.PI);
     const overLength = material && !material.deck && length > material.maxLength;
     const invalid = !connection || Boolean(overLength);
     ctx.strokeStyle = invalid ? crimson : game.tool === "cable" || game.tool === "twinCable" ? brass : "#E8E3D0";
     ctx.globalAlpha = 0.78;
-    ctx.lineWidth = game.tool === "deck" || game.tool === "reinforced" ? 10 : 4;
+    ctx.lineWidth = game.tool === "road" || game.tool === "deck" || game.tool === "reinforced" ? 10 : 4;
     ctx.setLineDash(game.tool === "cable" || game.tool === "twinCable" ? [5, 5] : []);
     ctx.beginPath();
     ctx.moveTo(start.x, start.y);
@@ -1236,7 +1469,7 @@ export class GameRenderer {
     ctx.fillText(
       overLength
         ? `OVER-LENGTH  ·  ${Math.round(length)}u / ${material.maxLength}u  ·  ${angle}°`
-        : invalid ? "CONNECT TO A MARKED JOINT" : `${Math.round(length)}u  ·  ${angle}°`,
+        : invalid ? "CONNECT TO A MARKED JOINT" : `${Math.round(length)}u  ·  ${angle}°  ·  ${estimatedCost ?? 0} SCRAP`,
       (start.x + end.x) / 2,
       (start.y + end.y) / 2 - 15,
     );
@@ -1248,11 +1481,11 @@ export class GameRenderer {
     if (!menu || game.screen !== "builder" || game.mode !== "draft") return;
     const member = game.members.find((item) => item.id === menu.memberId);
     if (!member) return;
-    const materials = ["deck", "reinforced", "strut", "cable", "twinCable"] as const;
+    const materials = ["road", "deck", "reinforced", "strut", "cable", "twinCable"] as const;
     const options = menu.editing
       ? [
           ...materials.map((kind) => ({
-            label: MATERIALS[kind].label.toUpperCase(),
+            label: `${MATERIALS[kind].label.toUpperCase()}  ·  ${game.getMaterialPricePer100(kind)}`,
             id: `piece:material:${kind}`,
           })),
           { label: "BACK", id: "piece:back" },
@@ -1279,7 +1512,7 @@ export class GameRenderer {
     ctx.fillRect(x, y, width, height);
     ctx.shadowBlur = 0;
     ctx.strokeRect(x, y, width, height);
-    this.text(ctx, menu.editing ? "EDIT MATERIAL" : `${member.kind.toUpperCase()} MEMBER`, x + width / 2, y + 18 * ui, 9.5, ui, "#E8CC94", "bold", "center");
+    this.text(ctx, menu.editing ? "EDIT MATERIAL · SCRAP / 100u" : `${member.kind.toUpperCase()} MEMBER`, x + width / 2, y + 18 * ui, 9.5, ui, "#E8CC94", "bold", "center");
     ctx.restore();
     const splitProjection = (() => {
       const a = game.joints.find((joint) => joint.id === member.a);
@@ -1414,6 +1647,35 @@ export class GameRenderer {
       ctx.moveTo(a.x + normalX * offset + dx * 0.08, a.y + normalY * offset + dy * 0.08);
       ctx.lineTo(b.x + normalX * offset - dx * 0.08, b.y + normalY * offset - dy * 0.08);
       ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  private drawRoadBlock(ctx: Canvas, a: { x: number; y: number }, b: { x: number; y: number }): void {
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    ctx.save();
+    ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
+    ctx.rotate(Math.atan2(b.y - a.y, b.x - a.x));
+    ctx.fillStyle = "#35423D";
+    ctx.strokeStyle = "#1E2A27";
+    ctx.lineWidth = 1.4;
+    ctx.fillRect(-length / 2, -6, length, 12);
+    ctx.strokeRect(-length / 2, -6, length, 12);
+    ctx.fillStyle = "rgba(255, 255, 255, .09)";
+    ctx.fillRect(-length / 2 + 2, -4.5, Math.max(0, length - 4), 2);
+    ctx.strokeStyle = "#E8CC94";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([7, 6]);
+    ctx.beginPath();
+    ctx.moveTo(-length / 2 + 5, 1);
+    ctx.lineTo(length / 2 - 5, 1);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const x of [-length / 2 + 4, length / 2 - 4]) {
+      ctx.fillStyle = "#D2B47A";
+      ctx.beginPath();
+      ctx.arc(x, -3, 1.2, 0, Math.PI * 2);
+      ctx.fill();
     }
     ctx.restore();
   }
@@ -1619,6 +1881,61 @@ export class GameRenderer {
     ctx.restore();
   }
 
+  private drawDebris(ctx: Canvas, game: CartGame): void {
+    for (const fragment of game.debris) {
+      const halfX = Math.cos(fragment.angle) * fragment.length / 2;
+      const halfY = Math.sin(fragment.angle) * fragment.length / 2;
+      const a = { x: fragment.x - halfX, y: fragment.y - halfY };
+      const b = { x: fragment.x + halfX, y: fragment.y + halfY };
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, fragment.life / 0.45);
+      if (fragment.kind === "road") {
+        this.drawRoadBlock(ctx, a, b);
+      } else if (fragment.kind === "cable" || fragment.kind === "twinCable") {
+        ctx.strokeStyle = fragment.kind === "twinCable" ? "#B98242" : "#4D7771";
+        ctx.lineWidth = fragment.kind === "twinCable" ? 6 : 3.5;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+        if (fragment.kind === "twinCable") {
+          ctx.strokeStyle = "#E8C994";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+          ctx.stroke();
+        }
+      } else {
+        const thickness = fragment.kind === "deck" || fragment.kind === "reinforced" ? 12 : 7;
+        const color = fragment.kind === "reinforced"
+          ? "#D5B475"
+          : fragment.kind === "strut" ? "#897963" : "#A8794E";
+        this.drawTimber(ctx, a, b, thickness, color);
+        this.drawIronEnds(ctx, a, b, thickness);
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawFailureSequence(ctx: Canvas, game: CartGame, ui: number): void {
+    const width = 242 * ui;
+    const height = 35 * ui;
+    const x = (1000 - width) / 2;
+    const y = Math.max(105 * ui, game.bridgeY - 112 * ui);
+    const pulse = 0.78 + Math.sin(game.elapsed * 18) * 0.12;
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "rgba(57, 34, 29, .94)";
+    ctx.strokeStyle = "#D26B50";
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(x, y, width, height);
+    ctx.strokeRect(x, y, width, height);
+    this.text(ctx, "STRUCTURE FAILING", 500, y + 15 * ui, 10, ui, "#FFD2B4", "bold", "center");
+    this.text(ctx, "WATCH THE SPAN GIVE WAY", 500, y + 28 * ui, 7.5, ui, "#E9B09F", "bold", "center");
+    ctx.restore();
+  }
+
   private drawHeader(ctx: Canvas, game: CartGame, ui: number): void {
     const touch = ui > 1.15;
     const top = 12 * ui;
@@ -1687,9 +2004,9 @@ export class GameRenderer {
     const y = game.stageHeight - 70 * ui;
     const h = 58 * ui;
     this.panel(ctx, { x: 12, y, width: 976, height: h }, ui, true);
-    const materials: ToolKind[] = ["deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
+    const materials: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
     materials.forEach((kind, index) => {
-      this.materialCard(ctx, game, { x: 17 + index * 44, y: y + 7 * ui, width: 42, height: 44 * ui }, kind, ui);
+      this.materialCard(ctx, game, { x: 14 + index * 40, y: y + 7 * ui, width: 38, height: 44 * ui }, kind, ui);
     });
     this.drawDockDivider(ctx, 383, y + 10 * ui, 39 * ui);
     const buttonY = y + 7 * ui;
@@ -1710,9 +2027,9 @@ export class GameRenderer {
     const y = game.stageHeight - 117 * ui;
     const h = 109 * ui;
     this.panel(ctx, { x: 8, y, width: 984, height: h }, ui, true);
-    const tools: ToolKind[] = ["deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
+    const tools: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
     tools.forEach((kind, index) => {
-      this.materialCard(ctx, game, { x: 25 + index * 112, y: y + 5 * ui, width: 106, height: 44 * ui }, kind, ui);
+      this.materialCard(ctx, game, { x: 16 + index * 108, y: y + 5 * ui, width: 104, height: 44 * ui }, kind, ui);
     });
     ctx.strokeStyle = "rgba(255, 239, 215, .26)";
     ctx.lineWidth = 1;
@@ -1743,6 +2060,7 @@ export class GameRenderer {
 
   private materialCard(ctx: Canvas, game: CartGame, rect: Rect, kind: ToolKind, ui: number): void {
     const labels: Record<ToolKind, string> = {
+      road: "ROAD",
       deck: "WOOD",
       reinforced: "OAK",
       strut: "STEEL",
@@ -1755,8 +2073,44 @@ export class GameRenderer {
     const motion = this.button(ctx, game, rect, "", `tool:${kind}`, ui, game.tool === kind, game.mode === "test");
     ctx.save();
     this.applyButtonTransform(ctx, rect, motion);
-    this.drawMaterialGlyph(ctx, rect.x + rect.width / 2, rect.y + rect.height * 0.4, kind, ui);
-    this.text(ctx, labels[kind], rect.x + rect.width / 2, rect.y + rect.height - 5.2 * ui, 7.2, ui, game.tool === kind ? dark : pale, "bold", "center");
+    const touch = ui > 1.15;
+    const materialKind: MaterialKind | undefined = kind === "pin" || kind === "gusset" || kind === "delete"
+      ? undefined
+      : kind;
+    const priceText = materialKind
+      ? touch
+        ? `${game.getMaterialPricePer100(materialKind)} SCRAP/100u`
+        : `${game.getMaterialPricePer100(materialKind)}/100u`
+      : kind === "pin"
+        ? `${PIN_COST} SCRAP`
+        : kind === "gusset"
+          ? `${GUSSET_COST} SCRAP`
+          : "";
+    this.drawMaterialGlyph(ctx, rect.x + rect.width / 2, rect.y + rect.height * 0.3, kind, ui);
+    this.text(
+      ctx,
+      labels[kind],
+      rect.x + rect.width / 2,
+      rect.y + rect.height - (priceText ? 13 : 5.2) * ui,
+      7.2,
+      ui,
+      game.tool === kind ? dark : pale,
+      "bold",
+      "center",
+    );
+    if (priceText) {
+      this.text(
+        ctx,
+        priceText,
+        rect.x + rect.width / 2,
+        rect.y + rect.height - 3.5 * ui,
+        touch ? 7 : 5.2,
+        ui,
+        game.tool === kind ? dark : "#E8B56E",
+        "bold",
+        "center",
+      );
+    }
     if (motion.wasHovered || (!game.hoverEnabled && game.tool === kind)) {
       this.drawMaterialTooltip(ctx, game, rect, kind, ui);
     }
@@ -1770,7 +2124,18 @@ export class GameRenderer {
     ctx.strokeStyle = kind === "cable" || kind === "twinCable" ? "#E8B56E" : pale;
     ctx.fillStyle = kind === "reinforced" || kind === "gusset" ? "#C39552" : "#587C71";
     ctx.lineWidth = Math.max(1, 1.35 * s);
-    if (kind === "deck" || kind === "reinforced") {
+    if (kind === "road") {
+      ctx.fillStyle = "#35423D";
+      ctx.strokeStyle = "#D2B47A";
+      ctx.fillRect(-10 * s, -5 * s, 20 * s, 10 * s);
+      ctx.strokeRect(-10 * s, -5 * s, 20 * s, 10 * s);
+      ctx.setLineDash([3 * s, 3 * s]);
+      ctx.beginPath();
+      ctx.moveTo(-7 * s, 0);
+      ctx.lineTo(7 * s, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (kind === "deck" || kind === "reinforced") {
       ctx.beginPath();
       ctx.moveTo(-10 * s, -4 * s);
       ctx.lineTo(10 * s, -4 * s);
@@ -1852,17 +2217,18 @@ export class GameRenderer {
 
   private drawMaterialTooltip(ctx: Canvas, game: CartGame, rect: Rect, kind: ToolKind, ui: number): void {
     const touch = ui > 1.15;
-    const spec = kind === "pin" || kind === "gusset" || kind === "delete" ? undefined : MATERIALS[kind];
+    const materialKind: MaterialKind | undefined = kind === "pin" || kind === "gusset" || kind === "delete"
+      ? undefined
+      : kind;
+    const spec = materialKind ? MATERIALS[materialKind] : undefined;
     const title = spec?.label.toUpperCase() ?? (kind === "pin" ? "ANCHOR PIN" : kind === "gusset" ? "GUSSET PLATE" : "DELETE MEMBER");
-    const lineOne = spec
-      ? `${spec.costPer100} / 100u   ·   WEIGHT ${spec.weightPerUnit.toFixed(2)}`
+    const lineOne = materialKind
+      ? `COST ${game.getMaterialPricePer100(materialKind)} SCRAP / 100u  (${(game.getMaterialPricePer100(materialKind) / 100).toFixed(2)}/u)`
       : kind === "delete"
         ? "SELECT A MEMBER   ·   REFUND ITS COST"
         : `${kind === "pin" ? PIN_COST : GUSSET_COST} SCRAP   ·   ${kind === "pin" ? "FIXED ANCHOR" : "JOINT REINFORCEMENT"}`;
     const lineTwo = spec
-      ? touch
-        ? `T ${spec.tensionLimit}  ·  C ${spec.compressionLimit}  ·  MAX ${spec.maxLength}u`
-        : `TENSION ${spec.tensionLimit}   ·   COMPRESSION ${spec.compressionLimit}   ·   MAX ${spec.maxLength}u`
+      ? `WT ${spec.weightPerUnit.toFixed(2)}/u  ·  T ${spec.tensionLimit}  C ${spec.compressionLimit}  B ${spec.bendingLimit}  ·  MAX ${spec.maxLength}u`
       : kind === "pin"
         ? "Adds a fixed footing outside the span"
         : kind === "gusset"

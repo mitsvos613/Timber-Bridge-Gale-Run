@@ -1,6 +1,7 @@
 import { Foley } from "./audio";
 import { bridgeHasContinuousDeck, nearestPointOnSegment, stepBridge, type BridgeBounds, type Cargo } from "./physics";
 import type {
+  BreakFragment,
   CartKind,
   GameMode,
   Joint,
@@ -49,7 +50,7 @@ export class CartGame {
   readonly platform: GamePlatformPort;
   screen: Screen = "title";
   mode: GameMode = "draft";
-  tool: ToolKind = "deck";
+  tool: ToolKind = "road";
   sectorIndex = 0;
   gauntletWave = 1;
   gauntletRun = false;
@@ -68,6 +69,7 @@ export class CartGame {
   joints: Joint[] = [];
   members: Member[] = [];
   particles: Particle[] = [];
+  debris: BreakFragment[] = [];
   cargo?: Cargo;
   buttons: HitButton[] = [];
   dragStart?: Point;
@@ -96,7 +98,9 @@ export class CartGame {
   private savedTestState = false;
   private shopFromResult = false;
   private physicsAccumulator = 0;
+  private failureSequenceTimer = 0;
   private trialSnapshot?: { joints: Joint[]; members: Member[] };
+  private manifestIndex = 0;
   campaignWorld = 0;
   selectedLevelIndex = 0;
   selectedJointId?: number;
@@ -134,7 +138,31 @@ export class CartGame {
   }
 
   get bounds(): BridgeBounds {
-    return { left: this.leftBank, right: this.rightBank, groundY: this.groundY, platformY: this.bridgeY };
+    return {
+      left: this.leftBank,
+      right: this.rightBank,
+      groundY: this.groundY,
+      leftPlatformY: this.leftPlatformY,
+      rightPlatformY: this.rightPlatformY,
+      leftOuterY: this.leftPlatformY - 14,
+      rightOuterY: this.rightPlatformY - 14,
+    };
+  }
+
+  get leftBankY(): number {
+    return this.bridgeY + (this.sector.bankHeights?.[0] ?? 0);
+  }
+
+  get rightBankY(): number {
+    return this.bridgeY + (this.sector.bankHeights?.[1] ?? 0);
+  }
+
+  get leftPlatformY(): number {
+    return this.leftBankY - 6;
+  }
+
+  get rightPlatformY(): number {
+    return this.rightBankY - 6;
   }
 
   get riskBudget(): number {
@@ -143,6 +171,10 @@ export class CartGame {
 
   get isRunning(): boolean {
     return this.screen === "builder" && this.mode === "test" && !this.adPaused && !this.visibilityPaused && !this.cargo?.stopped;
+  }
+
+  get failureSequenceActive(): boolean {
+    return this.failureSequenceTimer > 0;
   }
 
   setStage(height: number): void {
@@ -437,7 +469,12 @@ export class CartGame {
     if (this.hitstop > 0) this.hitstop = Math.max(0, this.hitstop - safeDt);
     this.screenShake = Math.max(0, this.screenShake - safeDt * 32);
     this.updateParticles(safeDt);
+    this.updateDebris(safeDt);
     this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, safeDt * 9);
+    if (this.failureSequenceTimer > 0 && !this.adPaused && !this.visibilityPaused) {
+      this.failureSequenceTimer = Math.max(0, this.failureSequenceTimer - safeDt);
+      if (this.failureSequenceTimer === 0) this.finishRun(false);
+    }
     if (!this.isRunning || !this.cargo || this.hitstop > 0) return;
     this.physicsAccumulator = Math.min(0.1, this.physicsAccumulator + safeDt);
     const fixedStep = 1 / 120;
@@ -459,7 +496,10 @@ export class CartGame {
         this.hitstop = 0.065;
         const a = this.joints.find((joint) => joint.id === member.a);
         const b = this.joints.find((joint) => joint.id === member.b);
-        if (a && b) this.burst({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, "#c98748", 12);
+        if (a && b) {
+          this.breakMember(member.kind, a, b);
+          this.burst({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, "#c98748", 12);
+        }
         this.failureReason = "A structural member reached critical stress and snapped.";
       }
       for (const joint of result.fractured) {
@@ -470,12 +510,18 @@ export class CartGame {
         this.failureReason = "A reinforced joint fractured under concentrated load.";
       }
       if (result.fell) {
-        if (this.failureReason === "The bridge could not carry the vehicle.") {
-          this.failureReason = "The vehicle lost the deck and fell from the span.";
+        if (this.failureSequenceTimer === 0) {
+          if (this.failureReason === "The bridge could not carry the vehicle.") {
+            this.failureReason = "The vehicle lost the deck and fell from the span.";
+          }
+          this.failureSequenceTimer = 1.35;
+          this.screenShake = Math.max(this.screenShake, 17);
+          this.foley.play("snap");
+          this.burst(this.cargo, "#E4A75D", 22);
         }
-        this.finishRun(false);
+        this.cargo.stopped = false;
       }
-      if (result.finished) this.finishRun(true);
+      if (result.finished && !this.advanceManifest()) this.finishRun(true);
       if (!wasStopped && this.cargo.stopped) this.platform.gameplay(false);
       this.physicsAccumulator -= fixedStep;
     }
@@ -544,7 +590,10 @@ export class CartGame {
   }
 
   get cargoLabel(): string {
-    return ({ cart: "STANDARD CART", keg: "POWDER KEG", ram: "SIEGE RAM", scout: "CAGED SCOUT" })[this.sector.cart];
+    const label = ({ cart: "STANDARD CART", keg: "POWDER KEG", ram: "SIEGE RAM", scout: "CAGED SCOUT" })[this.currentVehicle.cart];
+    return this.sector.manifest && this.sector.manifest.length > 1
+      ? `${label} · WAVE ${this.manifestIndex + 1}/${this.sector.manifest.length}`
+      : label;
   }
 
   get canAfford(): boolean {
@@ -556,7 +605,11 @@ export class CartGame {
   }
 
   get cartType(): CartKind {
-    return this.sector.cart;
+    return this.currentVehicle.cart;
+  }
+
+  private get currentVehicle(): { cart: CartKind; load: number } {
+    return this.sector.manifest?.[this.manifestIndex] ?? { cart: this.sector.cart, load: this.sector.load };
   }
 
   ensureSelectedLevelForWorld(): void {
@@ -571,7 +624,8 @@ export class CartGame {
     if (this.tool === "gusset") return `GUSSET PLATE  ·  ${GUSSET_COST} SCRAP`;
     if (this.tool === "delete") return "DELETE MEMBER  ·  TAP A MEMBER TO REFUND";
     const material = MATERIALS[this.tool];
-    return `${material.label.toUpperCase()}  ·  ${material.costPer100}/100  ·  ${material.weightPerUnit.toFixed(2)} WT/UNIT  ·  T${material.tensionLimit} / C${material.compressionLimit}`;
+    const pricePer100 = this.getMaterialPricePer100(this.tool);
+    return `${material.label.toUpperCase()}  ·  ${pricePer100} SCRAP / 100u (${(pricePer100 / 100).toFixed(2)}/u)  ·  WT ${material.weightPerUnit.toFixed(2)}/u  ·  T${material.tensionLimit} / C${material.compressionLimit} / B${material.bendingLimit}`;
   }
 
   private get upgradedStruts(): boolean {
@@ -594,8 +648,11 @@ export class CartGame {
 
   private resetVehicle(): void {
     const startX = Math.max(28, this.leftBank - 42);
-    const startY = this.bridgeY - 13;
-    const speed = this.sector.cart === "scout" ? 92 : this.sector.cart === "ram" ? 65 : 78;
+    const startSurfaceY = this.bounds.leftOuterY +
+      (this.leftPlatformY - this.bounds.leftOuterY) * Math.max(0, Math.min(1, startX / Math.max(1, this.leftBank)));
+    const startY = startSurfaceY - 7.5;
+    const currentVehicle = this.currentVehicle;
+    const speed = currentVehicle.cart === "scout" ? 103 : currentVehicle.cart === "ram" ? 73 : 87;
     if (this.cargo) {
       Object.assign(this.cargo, {
         x: startX,
@@ -604,8 +661,8 @@ export class CartGame {
         vy: 0,
         grounded: true,
         speed,
-        load: this.sector.load,
-        kind: this.sector.cart,
+        load: currentVehicle.load,
+        kind: currentVehicle.cart,
         stopped: true,
         active: false,
         angle: 0,
@@ -623,8 +680,8 @@ export class CartGame {
       vy: 0,
       grounded: true,
       speed,
-      load: this.sector.load,
-      kind: this.sector.cart,
+      load: currentVehicle.load,
+      kind: currentVehicle.cart,
       stopped: true,
       active: false,
       angle: 0,
@@ -637,6 +694,7 @@ export class CartGame {
 
   private clearBridge(notify = true): void {
     this.mode = "draft";
+    this.manifestIndex = 0;
     this.trialSnapshot = undefined;
     this.dragStart = undefined;
     this.dragOrigin = undefined;
@@ -650,14 +708,12 @@ export class CartGame {
     this.selectedJointId = undefined;
     this.failureReason = "The bridge could not carry the vehicle.";
     this.particles = [];
+    this.debris = [];
+    this.failureSequenceTimer = 0;
     this.spend = 0;
     this.resetIds();
-    const anchorY = this.sector.anchorY;
-    const pattern = [-18, 8, 32, -28, 18];
-    const derivedLeft = pattern[this.sectorIndex % pattern.length]! + (this.sector.world === "Mountain Storms" ? -12 : 0);
-    const derivedRight = pattern[(this.sectorIndex * 2 + 3) % pattern.length]! + (this.sector.world === "Grand Engineering" ? 8 : 0);
-    const leftAnchorY = this.bridgeY + (anchorY?.[0] ?? derivedLeft);
-    const rightAnchorY = this.bridgeY + (anchorY?.[1] ?? derivedRight);
+    const leftAnchorY = this.leftBankY;
+    const rightAnchorY = this.rightBankY;
     this.joints.push(
       { id: this.nextJointId++, x: this.leftBank, y: leftAnchorY, fixed: true, vx: 0, vy: 0, fracture: 0, paid: 0, gusset: false },
       { id: this.nextJointId++, x: this.rightBank, y: rightAnchorY, fixed: true, vx: 0, vy: 0, fracture: 0, paid: 0, gusset: false },
@@ -666,7 +722,20 @@ export class CartGame {
       this.joints.push({
         id: this.nextJointId++,
         x: this.leftBank + (this.rightBank - this.leftBank) * fraction,
-        y: this.bridgeY + 50,
+        y: this.bridgeY + 82,
+        fixed: true,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      });
+    }
+    for (const pocket of this.sector.anchorPockets ?? []) {
+      this.joints.push({
+        id: this.nextJointId++,
+        x: this.leftBank + (this.rightBank - this.leftBank) * pocket.fraction,
+        y: this.bridgeY + pocket.offsetY,
         fixed: true,
         vx: 0,
         vy: 0,
@@ -831,8 +900,11 @@ export class CartGame {
   }
 
   private isInBuildArea(point: Point): boolean {
+    const ceiling = this.sector.clearanceY === undefined
+      ? this.bridgeY - 180
+      : Math.max(this.bridgeY - 180, this.bridgeY + this.sector.clearanceY);
     return point.x >= 0 && point.x <= 1000 &&
-      point.y >= this.bridgeY - 180 && point.y <= this.groundY + 140;
+      point.y >= ceiling && point.y <= this.groundY + 140;
   }
 
   private nearestJoint(point: Point, distance = 19): Joint | undefined {
@@ -927,6 +999,20 @@ export class CartGame {
     return standard;
   }
 
+  getMaterialPricePer100(kind: MaterialKind): number {
+    return this.costRate(kind) * 100;
+  }
+
+  estimateMemberCost(kind: MaterialKind, length: number): number {
+    if (length <= 0) return 0;
+    const material = MATERIALS[kind];
+    const segmentCount = material.deck
+      ? Math.max(1, Math.ceil(length / Math.min(82, material.maxLength)))
+      : 1;
+    const segmentLength = length / segmentCount;
+    return segmentCount * Math.max(1, Math.ceil(segmentLength * this.costRate(kind)));
+  }
+
   private placeMember(from: Point, to: Point, allowNewEndpoint = false): void {
     const validFrom = this.connectionPoint(from);
     const connectedEnd = this.connectionPoint(to);
@@ -1017,7 +1103,7 @@ export class CartGame {
         b: b.id,
         kind: materialKind,
         rest: segmentLength,
-        cost: Math.max(1, Math.ceil(segmentLength * this.costRate(materialKind))),
+        cost: this.estimateMemberCost(materialKind, segmentLength),
         weight: segmentLength * material.weightPerUnit,
         stress: 0,
         stressType: "tension",
@@ -1211,7 +1297,7 @@ export class CartGame {
 
   private startTest(): void {
     if (!bridgeHasContinuousDeck(this.members, this.joints, this.bounds)) {
-      this.notify("CONNECT BOTH BANKS WITH A CONTINUOUS DECK");
+      this.notify("CONNECT ROAD BLOCKS FROM BOTH BANKS");
       return;
     }
     if (!this.cargo) {
@@ -1227,9 +1313,11 @@ export class CartGame {
     this.screen = "builder";
     this.elapsed = 0;
     this.physicsAccumulator = 0;
+    this.failureSequenceTimer = 0;
+    this.debris = [];
     this.cargo.active = true;
     this.cargo.stopped = false;
-    this.cargo.vx = 0;
+    this.cargo.vx = this.cargo.speed * 0.8;
     this.cargo.vy = 0;
     this.platform.gameplay(true);
     this.foley.play("stamp");
@@ -1238,6 +1326,9 @@ export class CartGame {
 
   private setDraft(): void {
     if (this.trialSnapshot) this.restoreTrial();
+    this.failureSequenceTimer = 0;
+    this.debris = [];
+    this.manifestIndex = 0;
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
     this.mode = "draft";
@@ -1247,6 +1338,9 @@ export class CartGame {
 
   private resetTrial(): void {
     if (this.trialSnapshot) this.restoreTrial();
+    this.failureSequenceTimer = 0;
+    this.debris = [];
+    this.manifestIndex = 0;
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
     this.mode = "draft";
@@ -1279,8 +1373,21 @@ export class CartGame {
     this.foley.play("stamp");
   }
 
+  private advanceManifest(): boolean {
+    if (!this.sector.manifest || this.manifestIndex + 1 >= this.sector.manifest.length) return false;
+    this.manifestIndex += 1;
+    this.resetVehicle();
+    if (!this.cargo) throw new Error("Vehicle must be initialized before a convoy wave starts.");
+    this.cargo.vx = this.cargo.speed * 0.8;
+    this.cargo.active = true;
+    this.cargo.stopped = false;
+    this.notify(`${this.cargoLabel} INBOUND`);
+    return true;
+  }
+
   private finishRun(success: boolean): void {
     if (!this.cargo || this.cargo.stopped && this.screen === "result") return;
+    this.failureSequenceTimer = 0;
     this.cargo.stopped = true;
     this.mode = "draft";
     this.screen = "result";
@@ -1291,7 +1398,6 @@ export class CartGame {
       this.platform.happyTime();
       this.recordScore();
     } else {
-      this.foley.play("snap");
       this.screenShake = 10;
       this.notify("THE LOAD IS LOST — REDRAFT OR RESET");
     }
@@ -1379,6 +1485,33 @@ export class CartGame {
         size: 1.3 + Math.random() * 2.5,
       });
     }
+  }
+
+  private breakMember(kind: MaterialKind, a: Joint, b: Joint): void {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    this.debris.push({
+      kind,
+      x: (a.x + b.x) / 2,
+      y: (a.y + b.y) / 2,
+      length: Math.hypot(dx, dy),
+      angle: Math.atan2(dy, dx),
+      vx: (a.vx + b.vx) / 2 + (Math.random() - 0.5) * 70,
+      vy: (a.vy + b.vy) / 2 - 22 - Math.random() * 36,
+      spin: (Math.random() - 0.5) * 5,
+      life: 1.8,
+    });
+  }
+
+  private updateDebris(dt: number): void {
+    this.debris = this.debris.filter((fragment) => {
+      fragment.x += fragment.vx * dt;
+      fragment.y += fragment.vy * dt;
+      fragment.vy += 150 * dt;
+      fragment.angle += fragment.spin * dt;
+      fragment.life -= dt;
+      return fragment.life > 0 && fragment.y < this.stageHeight + 120;
+    });
   }
 
   private updateParticles(dt: number): void {
