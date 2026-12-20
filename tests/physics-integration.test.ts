@@ -57,6 +57,10 @@ test("Planck is dev-only and requires explicit coupling validation", () => {
   assert.equal(resolvePhysicsEngine({ development: true, search: "?physics=planck", couplingValidated: true }).active, "planck");
 });
 
+test("CartGame Planck activation is disabled until adapter authority is proven", () => {
+  assert.equal(resolvePhysicsEngine({ development: true, search: "?physics=planck", couplingValidated: false }).active, "legacy");
+});
+
 test("engine switching reset is explicit in cart game contract", () => {
   const first = resolvePhysicsEngine({ development: true, search: "", couplingValidated: false });
   const second = resolvePhysicsEngine({ development: true, search: "?physics=standalone", couplingValidated: false });

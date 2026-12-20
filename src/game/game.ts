@@ -158,7 +158,7 @@ export class CartGame {
     this.physicsEngineSwitch = resolvePhysicsEngine({
       development: import.meta.env.DEV,
       search: window.location.search,
-      couplingValidated: new URLSearchParams(window.location.search).get("physics") === "planck" && import.meta.env.DEV,
+      couplingValidated: false,
       stored: storedPhysics,
     });
     this.setSector(0);
@@ -170,7 +170,7 @@ export class CartGame {
     this.physicsEngineSwitch = resolvePhysicsEngine({
       development: import.meta.env.DEV,
       search: requested === "standalone" ? "?physics=standalone" : requested === "planck" ? "?physics=planck" : "",
-      couplingValidated: requested === "planck" && import.meta.env.DEV,
+      couplingValidated: false,
     });
     try { localStorage.setItem("timber-bridge-physics-engine", requested); } catch { /* local storage may be unavailable */ }
     this.resetTrial();
