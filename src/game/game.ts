@@ -35,7 +35,32 @@ interface UndoEntry {
   joints: number[];
   gussets?: number[];
   replacedMembers?: Member[];
-  snapshot?: { joints: Joint[]; members: Member[]; spend: number };
+  snapshot?: ConstructionSnapshot;
+}
+
+interface ConstructionSnapshot {
+  joints: Joint[];
+  members: Member[];
+  spend: number;
+}
+
+interface JointMoveDrag {
+  jointId: number;
+  origin: Point;
+  pointerOffset: Point;
+  snapshot: ConstructionSnapshot;
+  invalid: boolean;
+}
+
+interface SelectionMoveDrag {
+  start: Point;
+  snapshot: ConstructionSnapshot;
+  invalid: boolean;
+}
+
+interface SelectionClipboard {
+  joints: Joint[];
+  members: Member[];
 }
 
 export interface HitButton {
@@ -73,8 +98,14 @@ export class CartGame {
   cargo?: Cargo;
   buttons: HitButton[] = [];
   dragStart?: Point;
+  movingJointId?: number;
   selectedMemberId?: number;
-  memberMenu?: { memberId: number; x: number; y: number; point: Point; editing: boolean };
+  selectionMode = false;
+  selectionMoveMode = false;
+  selectionBox?: Rect;
+  selectedJointIds = new Set<number>();
+  selectedMemberIds = new Set<number>();
+  memberMenu?: { memberId: number; x: number; y: number; point: Point };
   pointer?: Point;
   screenPointer?: Point;
   panStart?: Point;
@@ -90,6 +121,11 @@ export class CartGame {
   private nextJointId = 1;
   private nextMemberId = 1;
   private dragOrigin?: Point;
+  private jointMoveDrag?: JointMoveDrag;
+  private selectionDragStart?: Point;
+  private selectionMoveDrag?: SelectionMoveDrag;
+  private selectionClipboard?: SelectionClipboard;
+  private pasteCount = 0;
   private undoEntries: UndoEntry[] = [];
   private redoEntries: UndoEntry[] = [];
   private adPaused = false;
@@ -177,6 +213,26 @@ export class CartGame {
     return this.failureSequenceTimer > 0;
   }
 
+  get movingJointInvalid(): boolean {
+    return this.jointMoveDrag?.invalid ?? false;
+  }
+
+  get hasSelection(): boolean {
+    return this.selectedJointIds.size > 0 || this.selectedMemberIds.size > 0;
+  }
+
+  get hasSelectionClipboard(): boolean {
+    return Boolean(this.selectionClipboard?.members.length);
+  }
+
+  get hasMovableSelection(): boolean {
+    return this.joints.some((joint) => !joint.fixed && this.selectedJointIds.has(joint.id));
+  }
+
+  get selectionMoveInvalid(): boolean {
+    return this.selectionMoveDrag?.invalid ?? false;
+  }
+
   setStage(height: number): void {
     const oldY = this.bridgeY;
     this.stageHeight = Math.max(420, height);
@@ -240,12 +296,48 @@ export class CartGame {
 
   chooseTool(tool: ToolKind): void {
     if (this.mode !== "draft") return;
+    this.cancelJointMove();
+    this.cancelSelectionInteraction();
+    if (this.selectionMode) {
+      this.selectionMode = false;
+      this.clearSelection();
+    }
     this.tool = tool;
     this.foley.play("clack");
   }
 
   beginDrag(point: Point): void {
     if (this.screen !== "builder" || this.mode !== "draft") return;
+    if (this.selectionMode) {
+      if (this.selectionMoveMode && this.hasSelection && this.selectionContainsPoint(point)) {
+        this.selectionMoveDrag = { start: point, snapshot: this.makeSnapshot(), invalid: false };
+      } else {
+        this.selectionMoveMode = false;
+        this.clearSelection();
+        this.selectionDragStart = point;
+        this.selectionBox = { x: point.x, y: point.y, width: 0, height: 0 };
+      }
+      return;
+    }
+    if (this.movingJointId !== undefined) {
+      const joint = this.joints.find((item) => item.id === this.movingJointId);
+      if (!joint || joint.fixed) {
+        this.cancelJointMove();
+        return;
+      }
+      if (Math.hypot(joint.x - point.x, joint.y - point.y) > 24) {
+        this.notify("START THE DRAG ON THE HIGHLIGHTED JOINT");
+        return;
+      }
+      this.jointMoveDrag = {
+        jointId: joint.id,
+        origin: { x: joint.x, y: joint.y },
+        pointerOffset: { x: joint.x - point.x, y: joint.y - point.y },
+        snapshot: this.makeSnapshot(),
+        invalid: false,
+      };
+      return;
+    }
     this.dragOrigin = undefined;
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
@@ -280,6 +372,22 @@ export class CartGame {
   movePointer(worldPoint: Point, screenPoint = worldPoint): void {
     this.pointer = worldPoint;
     this.screenPointer = screenPoint;
+    if (this.pointerDown && this.selectionDragStart) {
+      this.selectionBox = this.rectFromPoints(this.selectionDragStart, worldPoint);
+    }
+    if (this.pointerDown && this.selectionMoveDrag) {
+      this.selectionMoveDrag.invalid = !this.tryMoveSelection({
+        x: worldPoint.x - this.selectionMoveDrag.start.x,
+        y: worldPoint.y - this.selectionMoveDrag.start.y,
+      }, this.selectionMoveDrag.snapshot);
+    }
+    if (this.pointerDown && this.jointMoveDrag) {
+      const candidate = {
+        x: worldPoint.x + this.jointMoveDrag.pointerOffset.x,
+        y: worldPoint.y + this.jointMoveDrag.pointerOffset.y,
+      };
+      this.jointMoveDrag.invalid = !this.tryMoveJoint(this.jointMoveDrag.jointId, candidate);
+    }
   }
 
   screenToWorld(point: Point): Point {
@@ -317,6 +425,18 @@ export class CartGame {
   }
 
   endDrag(point: Point): void {
+    if (this.selectionMoveDrag) {
+      this.finishSelectionMove(point);
+      return;
+    }
+    if (this.selectionDragStart) {
+      this.finishSelectionBox(point);
+      return;
+    }
+    if (this.jointMoveDrag) {
+      this.finishJointMove(point);
+      return;
+    }
     if (!this.dragStart || this.mode !== "draft") return;
     const start = this.dragStart;
     const origin = this.dragOrigin;
@@ -359,6 +479,8 @@ export class CartGame {
   }
 
   activate(id: string): void {
+    if (id === "side-panel-block") return;
+    if (!id.startsWith("piece:") && this.movingJointId !== undefined) this.cancelJointMove();
     if (!id.startsWith("piece:")) {
       this.memberMenu = undefined;
       this.selectedMemberId = undefined;
@@ -404,6 +526,18 @@ export class CartGame {
       case "title": this.goTitle(); break;
       case "draft": this.setDraft(); break;
       case "test": this.startTest(); break;
+      case "select-mode": this.toggleSelectionMode(); break;
+      case "selection-copy": this.copySelection(); break;
+      case "selection-paste": this.pasteSelection(); break;
+      case "selection-delete": this.deleteSelection(); break;
+      case "selection-move":
+        if (!this.hasMovableSelection) this.notify("SELECT A BRIDGE JOINT TO MOVE");
+        else {
+          this.selectionMoveMode = true;
+          this.notify("DRAG INSIDE THE SELECTION TO MOVE IT");
+        }
+        break;
+      case "selection-clear": this.clearSelection(); this.notify("SELECTION CLEARED"); break;
       case "undo": this.undo(); break;
       case "redo": this.redo(); break;
       case "clear": this.clearBridge(); break;
@@ -701,6 +835,17 @@ export class CartGame {
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
     this.pointer = undefined;
+    this.movingJointId = undefined;
+    this.jointMoveDrag = undefined;
+    this.selectionMode = false;
+    this.selectionMoveMode = false;
+    this.selectionDragStart = undefined;
+    this.selectionMoveDrag = undefined;
+    this.selectionBox = undefined;
+    this.selectedJointIds.clear();
+    this.selectedMemberIds.clear();
+    this.selectionClipboard = undefined;
+    this.pasteCount = 0;
     this.joints = [];
     this.members = [];
     this.undoEntries = [];
@@ -807,19 +952,145 @@ export class CartGame {
       x: screenPoint.x,
       y: screenPoint.y,
       point: { ...point },
-      editing: false,
     };
+  }
+
+  cancelJointMove(): void {
+    if (this.jointMoveDrag) this.restoreSnapshot(this.jointMoveDrag.snapshot);
+    this.jointMoveDrag = undefined;
+    this.movingJointId = undefined;
+    this.selectedJointId = undefined;
+  }
+
+  cancelSelectionInteraction(): void {
+    if (this.selectionMoveDrag) this.restoreSnapshot(this.selectionMoveDrag.snapshot);
+    this.selectionMoveDrag = undefined;
+    this.selectionDragStart = undefined;
+    this.selectionBox = undefined;
+  }
+
+  private toggleSelectionMode(): void {
+    this.cancelSelectionInteraction();
+    this.cancelJointMove();
+    this.selectionMode = !this.selectionMode;
+    this.clearSelection();
+    if (this.selectionMode) {
+      this.panMode = false;
+      this.notify("DRAG A BOX AROUND BRIDGE PIECES TO SELECT THEM");
+    }
+  }
+
+  private clearSelection(): void {
+    this.selectedJointIds.clear();
+    this.selectedMemberIds.clear();
+    this.selectionBox = undefined;
+    this.selectionMoveMode = false;
+  }
+
+  private rectFromPoints(start: Point, end: Point): Rect {
+    return {
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: Math.abs(end.x - start.x),
+      height: Math.abs(end.y - start.y),
+    };
+  }
+
+  private pointInRect(point: Point, rect: Rect): boolean {
+    return point.x >= rect.x && point.x <= rect.x + rect.width &&
+      point.y >= rect.y && point.y <= rect.y + rect.height;
+  }
+
+  private selectionBounds(): Rect | undefined {
+    const points = this.joints
+      .filter((joint) => this.selectedJointIds.has(joint.id))
+      .map(({ x, y }) => ({ x, y }));
+    if (!points.length) return undefined;
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    return {
+      x: Math.min(...xs),
+      y: Math.min(...ys),
+      width: Math.max(...xs) - Math.min(...xs),
+      height: Math.max(...ys) - Math.min(...ys),
+    };
+  }
+
+  private selectionContainsPoint(point: Point): boolean {
+    const bounds = this.selectionBounds();
+    return Boolean(bounds && point.x >= bounds.x - 16 && point.x <= bounds.x + bounds.width + 16 &&
+      point.y >= bounds.y - 16 && point.y <= bounds.y + bounds.height + 16);
+  }
+
+  private finishSelectionBox(point: Point): void {
+    if (!this.selectionDragStart) return;
+    const rect = this.rectFromPoints(this.selectionDragStart, point);
+    this.selectionDragStart = undefined;
+    this.selectionBox = undefined;
+    this.selectedJointIds.clear();
+    this.selectedMemberIds.clear();
+
+    if (rect.width < 6 && rect.height < 6) {
+      const joint = this.nearestJoint(point, 18);
+      if (joint) this.selectedJointIds.add(joint.id);
+      else {
+        const hit = this.nearestMember(point, 16);
+        if (hit) this.selectedMemberIds.add(hit.member.id);
+      }
+    } else {
+      for (const joint of this.joints) {
+        if (this.pointInRect(joint, rect)) this.selectedJointIds.add(joint.id);
+      }
+      for (const member of this.members) {
+        if (member.snapped) continue;
+        const a = this.joints.find((joint) => joint.id === member.a);
+        const b = this.joints.find((joint) => joint.id === member.b);
+        if (!a || !b) continue;
+        const minX = Math.min(a.x, b.x);
+        const maxX = Math.max(a.x, b.x);
+        const minY = Math.min(a.y, b.y);
+        const maxY = Math.max(a.y, b.y);
+        if (maxX >= rect.x && minX <= rect.x + rect.width &&
+            maxY >= rect.y && minY <= rect.y + rect.height) {
+          this.selectedMemberIds.add(member.id);
+        }
+      }
+    }
+
+    for (const member of this.members) {
+      if (!member.snapped && (this.selectedJointIds.has(member.a) || this.selectedJointIds.has(member.b))) {
+        this.selectedMemberIds.add(member.id);
+      }
+    }
+    for (const member of this.members) {
+      if (!this.selectedMemberIds.has(member.id)) continue;
+      this.selectedJointIds.add(member.a);
+      this.selectedJointIds.add(member.b);
+    }
+    this.selectionMoveMode = false;
+    this.notify(this.hasSelection ? `${this.selectedMemberIds.size} MEMBERS SELECTED` : "NO BRIDGE PIECES IN THAT BOX");
   }
 
   private activatePieceMenu(action: string): void {
     const menu = this.memberMenu;
     if (!menu) return;
-    if (action === "edit") {
-      menu.editing = true;
-      return;
-    }
-    if (action === "back") {
-      menu.editing = false;
+    if (action === "move") {
+      const member = this.members.find((item) => item.id === menu.memberId && !item.snapped);
+      const endpoints = member
+        ? [this.joints.find((joint) => joint.id === member.a), this.joints.find((joint) => joint.id === member.b)]
+          .filter((joint): joint is Joint => Boolean(joint && !joint.fixed))
+          .sort((a, b) => Math.hypot(a.x - menu.point.x, a.y - menu.point.y) - Math.hypot(b.x - menu.point.x, b.y - menu.point.y))
+        : [];
+      const joint = endpoints[0];
+      this.memberMenu = undefined;
+      this.selectedMemberId = undefined;
+      if (!joint) {
+        this.notify("FIXED MOUNTING POINTS CANNOT BE MOVED");
+        return;
+      }
+      this.movingJointId = joint.id;
+      this.selectedJointId = joint.id;
+      this.notify("DRAG THE HIGHLIGHTED JOINT TO MOVE IT");
       return;
     }
     if (action === "close") {
@@ -831,12 +1102,285 @@ export class CartGame {
       this.splitMember(menu.memberId, menu.point);
     } else if (action === "delete") {
       this.deleteMember(menu.point);
-    } else if (action.startsWith("material:")) {
-      const kind = action.slice(9) as MaterialKind;
-      if (kind in MATERIALS) this.editMemberMaterial(menu.memberId, kind);
     }
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
+  }
+
+  private tryMoveJoint(jointId: number, position: Point): boolean {
+    const joint = this.joints.find((item) => item.id === jointId);
+    if (!joint || joint.fixed || !this.isInBuildArea(position)) return false;
+    if (this.joints.some((other) => other.id !== jointId && Math.hypot(other.x - position.x, other.y - position.y) < 8)) return false;
+
+    const connected = this.members.filter((member) =>
+      !member.snapped && (member.a === jointId || member.b === jointId),
+    );
+    const updates: Array<{ member: Member; length: number; cost: number }> = [];
+    for (const member of connected) {
+      const other = this.joints.find((item) => item.id === (member.a === jointId ? member.b : member.a));
+      if (!other) return false;
+      const length = Math.hypot(other.x - position.x, other.y - position.y);
+      if (length < 8 || length > MATERIALS[member.kind].maxLength) return false;
+      updates.push({ member, length, cost: this.estimateMemberCost(member.kind, length) });
+    }
+
+    const updatedCosts = new Map(updates.map(({ member, cost }) => [member.id, cost]));
+    const projectedSpend = this.joints.reduce((sum, item) => sum + item.paid, 0) +
+      this.members.reduce((sum, member) => sum + (updatedCosts.get(member.id) ?? member.cost), 0);
+    if (projectedSpend > this.effectiveBudget) return false;
+
+    joint.x = position.x;
+    joint.y = position.y;
+    joint.vx = 0;
+    joint.vy = 0;
+    for (const { member, length, cost } of updates) {
+      member.rest = length;
+      member.cost = cost;
+      member.weight = length * MATERIALS[member.kind].weightPerUnit;
+      member.stress = 0;
+      member.damage = 0;
+    }
+    this.spend = projectedSpend;
+    return true;
+  }
+
+  private finishJointMove(point: Point): void {
+    const drag = this.jointMoveDrag;
+    if (!drag) return;
+    const valid = this.tryMoveJoint(drag.jointId, {
+      x: point.x + drag.pointerOffset.x,
+      y: point.y + drag.pointerOffset.y,
+    });
+    if (!valid) {
+      this.restoreSnapshot(drag.snapshot);
+      this.jointMoveDrag = undefined;
+      this.movingJointId = drag.jointId;
+      this.selectedJointId = drag.jointId;
+      this.notify("MOVE REJECTED — CHECK BUILD AREA, MEMBER LENGTH AND BUDGET");
+      return;
+    }
+    const movedJoint = this.joints.find((joint) => joint.id === drag.jointId);
+    if (!movedJoint) {
+      this.cancelJointMove();
+      return;
+    }
+    if (Math.hypot(movedJoint.x - drag.origin.x, movedJoint.y - drag.origin.y) <= 1) {
+      this.jointMoveDrag = undefined;
+      this.movingJointId = drag.jointId;
+      this.selectedJointId = drag.jointId;
+      return;
+    } else {
+      this.undoEntries.push({ members: [], joints: [], snapshot: drag.snapshot });
+      this.redoEntries = [];
+      this.foley.play("stamp");
+      this.notify("JOINT MOVED");
+    }
+    this.jointMoveDrag = undefined;
+    this.movingJointId = undefined;
+    this.selectedJointId = undefined;
+    this.pointer = undefined;
+  }
+
+  private copySelection(): void {
+    const members = this.members.filter((member) => !member.snapped && this.selectedMemberIds.has(member.id));
+    if (!members.length) {
+      this.notify("SELECT BRIDGE MEMBERS BEFORE COPYING");
+      return;
+    }
+    const jointIds = new Set(members.flatMap((member) => [member.a, member.b]));
+    this.selectionClipboard = {
+      joints: this.joints.filter((joint) => jointIds.has(joint.id)).map((joint) => ({ ...joint })),
+      members: members.map((member) => ({ ...member })),
+    };
+    this.pasteCount = 0;
+    this.foley.play("stamp");
+    this.notify(`${members.length} MEMBERS COPIED`);
+  }
+
+  private pasteSelection(): void {
+    const clipboard = this.selectionClipboard;
+    if (!clipboard?.members.length) {
+      this.notify("COPY BRIDGE MEMBERS BEFORE PASTING");
+      return;
+    }
+    const offsets = [
+      { x: 40, y: -28 }, { x: -40, y: -28 }, { x: 40, y: 28 }, { x: -40, y: 28 },
+      { x: 60, y: 0 }, { x: -60, y: 0 }, { x: 0, y: -50 }, { x: 0, y: 50 },
+    ];
+    const firstOffset = this.pasteCount % offsets.length;
+    let paste: { joints: Joint[]; members: Member[]; spend: number } | undefined;
+    for (let attempt = 0; attempt < offsets.length; attempt++) {
+      const offset = offsets[(firstOffset + attempt) % offsets.length]!;
+      const joints = clipboard.joints.map((joint, index) => ({
+        ...joint,
+        id: this.nextJointId + index,
+        x: joint.x + offset.x,
+        y: joint.y + offset.y,
+        fixed: false,
+        vx: 0,
+        vy: 0,
+        fracture: 0,
+        paid: 0,
+        gusset: false,
+      }));
+      if (joints.some((joint) =>
+        !this.isInBuildArea(joint) ||
+        this.joints.some((other) => Math.hypot(other.x - joint.x, other.y - joint.y) < 8),
+      )) continue;
+
+      const jointIds = new Map(clipboard.joints.map((joint, index) => [joint.id, this.nextJointId + index]));
+      let valid = true;
+      let addedSpend = 0;
+      const members: Member[] = [];
+      clipboard.members.forEach((member, index) => {
+        const a = joints.find((joint) => joint.id === jointIds.get(member.a));
+        const b = joints.find((joint) => joint.id === jointIds.get(member.b));
+        if (!a || !b) {
+          valid = false;
+          return;
+        }
+        const length = Math.hypot(b.x - a.x, b.y - a.y);
+        if (length > MATERIALS[member.kind].maxLength) valid = false;
+        const cost = this.estimateMemberCost(member.kind, length);
+        addedSpend += cost;
+        members.push({
+          ...member,
+          id: this.nextMemberId + index,
+          a: a.id,
+          b: b.id,
+          rest: length,
+          cost,
+          weight: length * MATERIALS[member.kind].weightPerUnit,
+          stress: 0,
+          snapped: false,
+          damage: 0,
+        });
+      });
+      if (!valid || this.spend + addedSpend > this.effectiveBudget) continue;
+      paste = { joints, members, spend: addedSpend };
+      break;
+    }
+    if (!paste) {
+      this.notify("PASTE BLOCKED — CHECK SPACE, MEMBER LIMITS AND BUDGET");
+      return;
+    }
+
+    const snapshot = this.makeSnapshot();
+    this.joints.push(...paste.joints);
+    this.members.push(...paste.members);
+    this.spend += paste.spend;
+    this.nextJointId += paste.joints.length;
+    this.nextMemberId += paste.members.length;
+    this.pasteCount += 1;
+    this.undoEntries.push({ members: [], joints: [], snapshot });
+    this.redoEntries = [];
+    this.selectedJointIds = new Set(paste.joints.map((joint) => joint.id));
+    this.selectedMemberIds = new Set(paste.members.map((member) => member.id));
+    this.selectionMode = true;
+    this.selectionMoveMode = false;
+    this.foley.play("stamp");
+    this.notify(`${paste.members.length} MEMBERS PASTED`);
+  }
+
+  private deleteSelection(): void {
+    const memberIds = this.selectedMemberIds;
+    const jointIds = this.selectedJointIds;
+    const hasDeletablePieces = this.members.some((member) => memberIds.has(member.id)) ||
+      this.joints.some((joint) => !joint.fixed && jointIds.has(joint.id));
+    if (!hasDeletablePieces) {
+      this.notify("SELECT BRIDGE PIECES BEFORE DELETING");
+      return;
+    }
+    const snapshot = this.makeSnapshot();
+    this.members = this.members.filter((member) => !memberIds.has(member.id));
+    const usedJointIds = new Set(this.members.flatMap((member) => [member.a, member.b]));
+    this.joints = this.joints.filter((joint) => joint.fixed || usedJointIds.has(joint.id) || !jointIds.has(joint.id));
+    this.recountSpend();
+    this.undoEntries.push({ members: [], joints: [], snapshot });
+    this.redoEntries = [];
+    const removed = memberIds.size;
+    this.clearSelection();
+    this.foley.play("tap");
+    this.notify(`${removed} MEMBERS DELETED`);
+  }
+
+  private tryMoveSelection(delta: Point, snapshot: ConstructionSnapshot): boolean {
+    const movingIds = new Set(snapshot.joints
+      .filter((joint) => !joint.fixed && this.selectedJointIds.has(joint.id))
+      .map((joint) => joint.id));
+    if (!movingIds.size) return false;
+    const positions = new Map(snapshot.joints.map((joint) => [
+      joint.id,
+      movingIds.has(joint.id) ? { x: joint.x + delta.x, y: joint.y + delta.y } : { x: joint.x, y: joint.y },
+    ]));
+    const movingJoints = snapshot.joints.filter((joint) => movingIds.has(joint.id));
+    if (movingJoints.some((joint) => !this.isInBuildArea(positions.get(joint.id)!))) return false;
+    for (let index = 0; index < movingJoints.length; index++) {
+      const one = positions.get(movingJoints[index]!.id)!;
+      for (const other of snapshot.joints) {
+        if (other.id === movingJoints[index]!.id || movingIds.has(other.id)) continue;
+        const position = positions.get(other.id)!;
+        if (Math.hypot(one.x - position.x, one.y - position.y) < 8) return false;
+      }
+      for (let otherIndex = index + 1; otherIndex < movingJoints.length; otherIndex++) {
+        const other = positions.get(movingJoints[otherIndex]!.id)!;
+        if (Math.hypot(one.x - other.x, one.y - other.y) < 8) return false;
+      }
+    }
+
+    const updates = new Map<number, { length: number; cost: number }>();
+    for (const member of snapshot.members) {
+      if (member.snapped || (!movingIds.has(member.a) && !movingIds.has(member.b))) continue;
+      const a = positions.get(member.a);
+      const b = positions.get(member.b);
+      if (!a || !b) return false;
+      const length = Math.hypot(b.x - a.x, b.y - a.y);
+      if (length < 8 || length > MATERIALS[member.kind].maxLength) return false;
+      updates.set(member.id, { length, cost: this.estimateMemberCost(member.kind, length) });
+    }
+    const projectedSpend = snapshot.joints.reduce((sum, joint) => sum + joint.paid, 0) +
+      snapshot.members.reduce((sum, member) => sum + (updates.get(member.id)?.cost ?? member.cost), 0);
+    if (projectedSpend > this.effectiveBudget) return false;
+
+    this.joints = snapshot.joints.map((joint) => {
+      const position = positions.get(joint.id)!;
+      return movingIds.has(joint.id)
+        ? { ...joint, ...position, vx: 0, vy: 0 }
+        : { ...joint };
+    });
+    this.members = snapshot.members.map((member) => {
+      const update = updates.get(member.id);
+      return update
+        ? {
+            ...member,
+            rest: update.length,
+            cost: update.cost,
+            weight: update.length * MATERIALS[member.kind].weightPerUnit,
+            stress: 0,
+            damage: 0,
+          }
+        : { ...member };
+    });
+    this.spend = projectedSpend;
+    return true;
+  }
+
+  private finishSelectionMove(point: Point): void {
+    const drag = this.selectionMoveDrag;
+    if (!drag) return;
+    const delta = { x: point.x - drag.start.x, y: point.y - drag.start.y };
+    if (!this.tryMoveSelection(delta, drag.snapshot)) {
+      this.restoreSnapshot(drag.snapshot);
+      this.selectionMoveMode = true;
+      this.notify("MOVE REJECTED — CHECK BUILD AREA, MEMBER LENGTH AND BUDGET");
+    } else if (Math.hypot(delta.x, delta.y) > 1) {
+      this.undoEntries.push({ members: [], joints: [], snapshot: drag.snapshot });
+      this.redoEntries = [];
+      this.selectionMoveMode = false;
+      this.foley.play("stamp");
+      this.notify("SELECTION MOVED");
+    }
+    this.selectionMoveDrag = undefined;
   }
 
   private splitMember(memberId: number, point: Point): void {
@@ -864,39 +1408,6 @@ export class CartGame {
     this.redoEntries = [];
     this.foley.play("stamp");
     this.notify("MEMBER SPLIT — NEW STRUCTURAL JOINT ADDED");
-  }
-
-  private editMemberMaterial(memberId: number, kind: MaterialKind): void {
-    const member = this.members.find((item) => item.id === memberId && !item.snapped);
-    if (!member) return;
-    if (this.sector.restrictedMaterials?.length && !this.sector.restrictedMaterials.includes(kind)) {
-      this.notify("MATERIAL LOCKED — THIS CONTRACT RESTRICTS AVAILABLE MEMBERS");
-      return;
-    }
-    const a = this.joints.find((joint) => joint.id === member.a);
-    const b = this.joints.find((joint) => joint.id === member.b);
-    if (!a || !b) return;
-    const length = Math.hypot(b.x - a.x, b.y - a.y);
-    if (length > MATERIALS[kind].maxLength) {
-      this.notify(`${MATERIALS[kind].label.toUpperCase()} LIMIT ${MATERIALS[kind].maxLength} — MEMBER IS TOO LONG`);
-      return;
-    }
-    const cost = Math.max(1, Math.ceil(length * this.costRate(kind)));
-    if (this.spend - member.cost + cost > this.effectiveBudget) {
-      this.notify("BUDGET EXCEEDED — CANNOT UPGRADE THIS MEMBER");
-      return;
-    }
-    const snapshot = this.makeSnapshot();
-    this.spend += cost - member.cost;
-    member.kind = kind;
-    member.cost = cost;
-    member.weight = length * MATERIALS[kind].weightPerUnit;
-    member.stress = 0;
-    member.damage = 0;
-    this.undoEntries.push({ members: [], joints: [], snapshot });
-    this.redoEntries = [];
-    this.foley.play(kind === "cable" || kind === "twinCable" ? "cable" : "timber");
-    this.notify(`MEMBER EDITED — ${MATERIALS[kind].label.toUpperCase()}`);
   }
 
   private isInBuildArea(point: Point): boolean {
@@ -1307,6 +1818,9 @@ export class CartGame {
       joints: this.joints.map((joint) => ({ ...joint })),
       members: this.members.map((member) => ({ ...member })),
     };
+    this.cancelSelectionInteraction();
+    this.selectionMode = false;
+    this.clearSelection();
     this.memberMenu = undefined;
     this.selectedMemberId = undefined;
     this.mode = "test";

@@ -494,6 +494,7 @@ export class GameRenderer {
     this.drawCargo(ctx, game);
     this.drawDebris(ctx, game);
     this.drawParticles(ctx, game);
+    this.drawSelectionBox(ctx, game);
 
     ctx.fillStyle = "rgba(255, 237, 213, .78)";
     ctx.font = `italic ${11 * ui}px Georgia, serif`;
@@ -1417,6 +1418,17 @@ export class GameRenderer {
         this.drawIronEnds(ctx, a, b, thickness);
       }
       if (game.mode === "test" && ratio > 0.06) this.drawStressMark(ctx, a, b, member.stressType, ratio, ui);
+      if (game.selectedMemberIds.has(member.id)) {
+        ctx.save();
+        ctx.strokeStyle = "#F3C86B";
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
     const selected = game.members.find((member) => member.id === game.selectedMemberId);
     const a = selected && joints.get(selected.a);
@@ -1481,23 +1493,14 @@ export class GameRenderer {
     if (!menu || game.screen !== "builder" || game.mode !== "draft") return;
     const member = game.members.find((item) => item.id === menu.memberId);
     if (!member) return;
-    const materials = ["road", "deck", "reinforced", "strut", "cable", "twinCable"] as const;
-    const options = menu.editing
-      ? [
-          ...materials.map((kind) => ({
-            label: `${MATERIALS[kind].label.toUpperCase()}  ·  ${game.getMaterialPricePer100(kind)}`,
-            id: `piece:material:${kind}`,
-          })),
-          { label: "BACK", id: "piece:back" },
-        ]
-      : [
-          { label: "SPLIT MEMBER", id: "piece:split" },
-          { label: "DELETE MEMBER", id: "piece:delete" },
-          { label: "EDIT MATERIAL", id: "piece:edit" },
-          { label: "CLOSE", id: "piece:close" },
-        ];
+    const options = [
+      { label: "SPLIT MEMBER", id: "piece:split" },
+      { label: "DELETE MEMBER", id: "piece:delete" },
+      { label: "EDIT NODE", id: "piece:move" },
+      { label: "CLOSE", id: "piece:close" },
+    ];
     const padding = 7 * ui;
-    const width = (menu.editing ? 166 : 148) * ui;
+    const width = 148 * ui;
     const headerHeight = 28 * ui;
     const rowHeight = 27 * ui;
     const height = padding * 2 + headerHeight + rowHeight * options.length;
@@ -1512,7 +1515,7 @@ export class GameRenderer {
     ctx.fillRect(x, y, width, height);
     ctx.shadowBlur = 0;
     ctx.strokeRect(x, y, width, height);
-    this.text(ctx, menu.editing ? "EDIT MATERIAL · SCRAP / 100u" : `${member.kind.toUpperCase()} MEMBER`, x + width / 2, y + 18 * ui, 9.5, ui, "#E8CC94", "bold", "center");
+    this.text(ctx, `${member.kind.toUpperCase()} MEMBER`, x + width / 2, y + 18 * ui, 9.5, ui, "#E8CC94", "bold", "center");
     ctx.restore();
     const splitProjection = (() => {
       const a = game.joints.find((joint) => joint.id === member.a);
@@ -1565,8 +1568,8 @@ export class GameRenderer {
     for (const joint of game.joints.filter((item) => !item.fixed)) {
       ctx.save();
       ctx.translate(joint.x, joint.y);
-      if (game.selectedJointId === joint.id) {
-        ctx.strokeStyle = "#7DFFB2";
+      if (game.selectedJointId === joint.id || game.selectedJointIds.has(joint.id)) {
+        ctx.strokeStyle = game.movingJointInvalid || game.selectionMoveInvalid ? crimson : "#7DFFB2";
         ctx.lineWidth = 2;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
@@ -1881,6 +1884,19 @@ export class GameRenderer {
     ctx.restore();
   }
 
+  private drawSelectionBox(ctx: Canvas, game: CartGame): void {
+    const box = game.selectionBox;
+    if (!box || !game.selectionMode) return;
+    ctx.save();
+    ctx.fillStyle = "rgba(243, 200, 107, .14)";
+    ctx.strokeStyle = "#F3C86B";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([7, 5]);
+    ctx.fillRect(box.x, box.y, box.width, box.height);
+    ctx.strokeRect(box.x, box.y, box.width, box.height);
+    ctx.restore();
+  }
+
   private drawDebris(ctx: Canvas, game: CartGame): void {
     for (const fragment of game.debris) {
       const halfX = Math.cos(fragment.angle) * fragment.length / 2;
@@ -1999,58 +2015,101 @@ export class GameRenderer {
   private drawDock(ctx: Canvas, game: CartGame, ui: number): void {
     if (ui > 1.15) {
       this.drawTouchDock(ctx, game, ui);
-      return;
+    } else {
+      const tools: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset"];
+      const cardWidth = 82;
+      const gap = 6;
+      const barWidth = tools.length * cardWidth + (tools.length - 1) * gap + 28;
+      const x = (1000 - barWidth) / 2;
+      const y = game.stageHeight - 70;
+      this.panel(ctx, { x, y, width: barWidth, height: 58 }, ui, true);
+      tools.forEach((kind, index) => {
+        this.materialCard(ctx, game, { x: x + 14 + index * (cardWidth + gap), y: y + 7, width: cardWidth, height: 44 }, kind, ui);
+      });
     }
-    const y = game.stageHeight - 70 * ui;
-    const h = 58 * ui;
-    this.panel(ctx, { x: 12, y, width: 976, height: h }, ui, true);
-    const materials: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
-    materials.forEach((kind, index) => {
-      this.materialCard(ctx, game, { x: 14 + index * 40, y: y + 7 * ui, width: 38, height: 44 * ui }, kind, ui);
-    });
-    this.drawDockDivider(ctx, 383, y + 10 * ui, 39 * ui);
-    const buttonY = y + 7 * ui;
-    this.button(ctx, game, { x: 393, y: buttonY, width: 42, height: 44 * ui }, "UNDO", "undo", ui);
-    this.button(ctx, game, { x: 438, y: buttonY, width: 42, height: 44 * ui }, "REDO", "redo", ui);
-    this.button(ctx, game, { x: 483, y: buttonY, width: 42, height: 44 * ui }, "CLEAR", "clear", ui);
-    this.button(ctx, game, { x: 528, y: buttonY, width: 42, height: 44 * ui }, "RESET", "reset", ui);
-    this.button(ctx, game, { x: 573, y: buttonY, width: 40, height: 44 * ui }, game.panMode ? "PAN ON" : "PAN", "pan", ui, game.panMode);
-    this.button(ctx, game, { x: 616, y: buttonY, width: 44, height: 44 * ui }, `FIX ${game.data.repairs}`, "patch", ui, false, game.data.repairs < 1);
-    this.button(ctx, game, { x: 663, y: buttonY, width: 30, height: 44 * ui }, "−", "zoom-out", ui);
-    this.button(ctx, game, { x: 696, y: buttonY, width: 36, height: 44 * ui }, `${Math.round(game.cameraZoom * 100)}`, "zoom-reset", ui);
-    this.button(ctx, game, { x: 735, y: buttonY, width: 30, height: 44 * ui }, "+", "zoom-in", ui);
-    this.button(ctx, game, { x: 770, y: buttonY, width: 52, height: 44 * ui }, game.data.riskEnabled ? "RISK +" : "RISK", "risk", ui, game.data.riskEnabled, game.mode === "test" || game.gauntletRun);
-    this.primaryTestButton(ctx, game, { x: 805, y: buttonY, width: 179, height: 44 * ui }, ui);
+    this.drawSideTools(ctx, game, ui);
   }
 
   private drawTouchDock(ctx: Canvas, game: CartGame, ui: number): void {
-    const y = game.stageHeight - 117 * ui;
-    const h = 109 * ui;
+    const y = game.stageHeight - 74 * ui;
+    const h = 66 * ui;
     this.panel(ctx, { x: 8, y, width: 984, height: h }, ui, true);
-    const tools: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset", "delete"];
+    const tools: ToolKind[] = ["road", "deck", "reinforced", "strut", "cable", "twinCable", "pin", "gusset"];
+    const firstX = (1000 - tools.length * 108) / 2 + 2;
     tools.forEach((kind, index) => {
-      this.materialCard(ctx, game, { x: 16 + index * 108, y: y + 5 * ui, width: 104, height: 44 * ui }, kind, ui);
+      this.materialCard(ctx, game, { x: firstX + index * 108, y: y + 7 * ui, width: 104, height: 52 * ui }, kind, ui);
     });
-    ctx.strokeStyle = "rgba(255, 239, 215, .26)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(18, y + 55 * ui);
-    ctx.lineTo(982, y + 55 * ui);
-    ctx.stroke();
-    const buttonY = y + 61 * ui;
-    const actions = [
-      { x: 18, width: 98, label: "UNDO", id: "undo" },
-      { x: 120, width: 98, label: "REDO", id: "redo" },
-      { x: 222, width: 98, label: "CLEAR", id: "clear" },
-      { x: 324, width: 98, label: "RESET", id: "reset" },
-      { x: 426, width: 98, label: game.panMode ? "PAN ON" : "PAN", id: "pan", active: game.panMode },
-      { x: 528, width: 104, label: `FIX ${game.data.repairs}`, id: "patch", disabled: game.data.repairs < 1 },
-      { x: 636, width: 116, label: `${Math.round(game.cameraZoom * 100)}% ZOOM`, id: "zoom-cycle" },
-    ];
-    for (const action of actions) {
-      this.button(ctx, game, { x: action.x, y: buttonY, width: action.width, height: 44 * ui }, action.label, action.id, ui, action.active ?? false, action.disabled ?? false);
-    }
-    this.primaryTestButton(ctx, game, { x: 760, y: buttonY, width: 223, height: 44 * ui }, ui);
+  }
+
+  private drawSideTools(ctx: Canvas, game: CartGame, ui: number): void {
+    const width = 142 * ui;
+    const x = 1000 - width - 10 * ui;
+    const y = 72 * ui;
+    const rows = 10;
+    const padding = 6 * ui;
+    const headerHeight = 24 * ui;
+    const gap = 3 * ui;
+    const dockTop = game.stageHeight - (ui > 1.15 ? 74 : 70) * ui;
+    const available = Math.max(0, dockTop - y - 8 * ui);
+    const rowHeight = Math.min(27 * ui, Math.max(12 * ui,
+      (available - padding * 2 - headerHeight - gap * (rows - 1)) / rows));
+    const height = padding * 2 + headerHeight + rowHeight * rows + gap * (rows - 1);
+    game.addButton("side-panel-block", { x, y, width, height });
+    ctx.save();
+    ctx.fillStyle = "rgba(46, 37, 31, .88)";
+    ctx.strokeStyle = "rgba(220, 187, 137, .78)";
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(x, y, width, height);
+    ctx.strokeRect(x, y, width, height);
+    this.text(ctx, "TOOLS", x + width / 2, y + 17 * ui, 10, ui, "#E8CC94", "bold", "center");
+    ctx.restore();
+
+    const innerX = x + padding;
+    const innerWidth = width - padding * 2;
+    const columnGap = 4 * ui;
+    const columnWidth = (innerWidth - columnGap) / 2;
+    const rowY = (index: number) => y + padding + headerHeight + index * (rowHeight + gap);
+    const button = (label: string, id: string, col: number, row: number, active = false, disabled = false, full = false) => {
+      this.button(
+        ctx,
+        game,
+        {
+          x: full ? innerX : innerX + col * (columnWidth + columnGap),
+          y: rowY(row),
+          width: full ? innerWidth : columnWidth,
+          height: rowHeight,
+        },
+        label,
+        id,
+        ui,
+        active,
+        disabled,
+      );
+    };
+    const editingDisabled = game.mode !== "draft";
+    button("UNDO", "undo", 0, 0);
+    button("REDO", "redo", 1, 0);
+    button("CLEAR", "clear", 0, 1);
+    button("RESET", "reset", 1, 1);
+    button(game.panMode ? "PAN ON" : "PAN", "pan", 0, 2, game.panMode);
+    button(`FIX ${game.data.repairs}`, "patch", 1, 2, false, game.data.repairs < 1);
+    button("− ZOOM", "zoom-out", 0, 3);
+    button("+ ZOOM", "zoom-in", 1, 3);
+    button(`${Math.round(game.cameraZoom * 100)}%`, "zoom-reset", 0, 4);
+    button(game.data.riskEnabled ? "RISK +" : "RISK", "risk", 1, 4, game.data.riskEnabled, game.mode === "test" || game.gauntletRun);
+    button("SELECT", "select-mode", 0, 5, game.selectionMode, editingDisabled, true);
+    button("COPY", "selection-copy", 0, 6, false, editingDisabled || !game.selectedMemberIds.size);
+    button("PASTE", "selection-paste", 1, 6, false, editingDisabled || !game.hasSelectionClipboard);
+    button("DELETE", "selection-delete", 0, 7, false, editingDisabled || !game.hasSelection);
+    button("MOVE", "selection-move", 1, 7, game.selectionMoveMode, editingDisabled || !game.hasMovableSelection);
+    button("ERASE MEMBER", "tool:delete", 0, 8, game.tool === "delete", editingDisabled);
+    button("CLEAR SEL", "selection-clear", 1, 8, false, !game.hasSelection);
+    this.primaryTestButton(ctx, game, {
+      x: innerX,
+      y: rowY(9),
+      width: innerWidth,
+      height: rowHeight,
+    }, ui);
   }
 
   private primaryTestButton(ctx: Canvas, game: CartGame, rect: Rect, ui: number): void {
@@ -2073,44 +2132,18 @@ export class GameRenderer {
     const motion = this.button(ctx, game, rect, "", `tool:${kind}`, ui, game.tool === kind, game.mode === "test");
     ctx.save();
     this.applyButtonTransform(ctx, rect, motion);
-    const touch = ui > 1.15;
-    const materialKind: MaterialKind | undefined = kind === "pin" || kind === "gusset" || kind === "delete"
-      ? undefined
-      : kind;
-    const priceText = materialKind
-      ? touch
-        ? `${game.getMaterialPricePer100(materialKind)} SCRAP/100u`
-        : `${game.getMaterialPricePer100(materialKind)}/100u`
-      : kind === "pin"
-        ? `${PIN_COST} SCRAP`
-        : kind === "gusset"
-          ? `${GUSSET_COST} SCRAP`
-          : "";
     this.drawMaterialGlyph(ctx, rect.x + rect.width / 2, rect.y + rect.height * 0.3, kind, ui);
     this.text(
       ctx,
       labels[kind],
       rect.x + rect.width / 2,
-      rect.y + rect.height - (priceText ? 13 : 5.2) * ui,
+      rect.y + rect.height - 5.2 * ui,
       7.2,
       ui,
       game.tool === kind ? dark : pale,
       "bold",
       "center",
     );
-    if (priceText) {
-      this.text(
-        ctx,
-        priceText,
-        rect.x + rect.width / 2,
-        rect.y + rect.height - 3.5 * ui,
-        touch ? 7 : 5.2,
-        ui,
-        game.tool === kind ? dark : "#E8B56E",
-        "bold",
-        "center",
-      );
-    }
     if (motion.wasHovered || (!game.hoverEnabled && game.tool === kind)) {
       this.drawMaterialTooltip(ctx, game, rect, kind, ui);
     }

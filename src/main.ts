@@ -74,7 +74,7 @@ canvas.addEventListener("pointerdown", (event) => {
   game.pointerDown = true;
   game.movePointer(world, point);
   pressedButton = game.hitButton(point);
-  if (!pressedButton && game.screen === "builder" && game.panMode) game.beginPan(point);
+  if (!pressedButton && game.screen === "builder" && game.panMode && !game.selectionMode) game.beginPan(point);
   else if (!pressedButton) game.beginDrag(world);
 });
 
@@ -103,6 +103,8 @@ canvas.addEventListener("pointercancel", () => {
   pressedButton = undefined;
   game.pointerDown = false;
   game.endPan();
+  game.cancelJointMove();
+  game.cancelSelectionInteraction();
   game.dragStart = undefined;
   game.pointer = undefined;
 });
