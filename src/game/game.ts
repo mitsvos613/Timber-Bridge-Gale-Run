@@ -17,6 +17,7 @@ import type {
 } from "./model";
 import { SaveStore } from "./persistence";
 import { GUSSET_COST, MATERIALS, PIN_COST, SECTORS, UPGRADE_COSTS } from "./sectors";
+import { resolvePhysicsEngine, type PhysicsEngineSwitch } from "../core/physics/engine-switch.ts";
 
 interface GamePlatformPort {
   readonly adsAvailable: boolean;
@@ -73,6 +74,7 @@ export class CartGame {
   readonly foley: Foley;
   readonly data: PersistentData;
   readonly platform: GamePlatformPort;
+  physicsEngineSwitch: PhysicsEngineSwitch;
   screen: Screen = "title";
   mode: GameMode = "draft";
   tool: ToolKind = "road";
@@ -149,10 +151,32 @@ export class CartGame {
     this.platform = platform;
     this.scores = scores;
     this.soundOn = !this.data.muted;
+    let storedPhysics: string | null = null;
+    try { storedPhysics = localStorage.getItem("timber-bridge-physics-engine"); } catch { /* local storage may be unavailable */ }
+    this.physicsEngineSwitch = resolvePhysicsEngine({
+      development: import.meta.env.DEV,
+      search: window.location.search,
+      couplingValidated: false,
+      stored: storedPhysics,
+    });
     this.setSector(0);
   }
 
   private readonly scores?: ScorePort;
+
+  selectPhysicsEngine(requested: "legacy" | "standalone"): PhysicsEngineSwitch {
+    this.physicsEngineSwitch = resolvePhysicsEngine({
+      development: import.meta.env.DEV,
+      search: requested === "standalone" ? "?physics=standalone" : "",
+      couplingValidated: false,
+    });
+    try { localStorage.setItem("timber-bridge-physics-engine", requested); } catch { /* local storage may be unavailable */ }
+    this.resetTrial();
+    if (this.physicsEngineSwitch.active !== requested) this.notify(this.physicsEngineSwitch.reason ?? "Physics engine fallback applied");
+    return this.physicsEngineSwitch;
+  }
+
+  get activePhysicsEngine(): "legacy" | "standalone" { return this.physicsEngineSwitch.active; }
 
   get shopBackLabel(): string {
     return this.shopFromResult ? "BACK TO RESULTS" : "RETURN TO DRAFT";
