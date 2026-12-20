@@ -87,8 +87,8 @@ export function legacyCargoToVehicle(cargo: Cargo, deckSegments: Array<{ x0: num
   return {
     chassis: { position: { x: cargo.x, y: cargo.y }, velocity: { x: cargo.vx, y: cargo.vy }, angle: cargo.angle, angularVelocity: 0, mass: 10, inertia: 700 },
     wheels: [
-      { id: 1, position: { x: cargo.x - 19, y: wheelY }, velocity: { x: cargo.vx, y: cargo.vy }, radius: 7.5, suspensionRest: 14, compression: 0, grounded: cargo.grounded },
-      { id: 2, position: { x: cargo.x + 19, y: wheelY }, velocity: { x: cargo.vx, y: cargo.vy }, radius: 7.5, suspensionRest: 14, compression: 0, grounded: cargo.grounded },
+      { id: 1, position: { x: cargo.x - 19, y: wheelY }, velocity: { x: cargo.vx, y: cargo.vy }, radius: 7.5, suspensionRest: 14, compression: 0, grounded: cargo.grounded, mass: 0 },
+      { id: 2, position: { x: cargo.x + 19, y: wheelY }, velocity: { x: cargo.vx, y: cargo.vy }, radius: 7.5, suspensionRest: 14, compression: 0, grounded: cargo.grounded, mass: 0 },
     ],
     gravity: { x: 0, y: 9.81 },
     terrain,

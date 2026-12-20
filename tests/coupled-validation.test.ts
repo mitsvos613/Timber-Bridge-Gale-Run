@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { stepCoupledStaggered, deckSegments, transferWheelLoads } from "../src/core/physics/coupling.ts";
+import { stepCoupledFixed, stepCoupledStaggered, deckSegments, transferWheelLoads } from "../src/core/physics/coupling.ts";
 import { createFlatVehicle } from "../src/core/physics/vehicle.ts";
 import type { EngineState } from "../src/core/physics/structural-engine.ts";
 
@@ -23,6 +23,8 @@ function configuredVehicle() {
   vehicle.chassis.position = { x: 0, y: 10 };
   vehicle.wheels[0]!.position = { x: -20, y: 17 };
   vehicle.wheels[1]!.position = { x: 20, y: 17 };
+  vehicle.wheels[0]!.grounded = true;
+  vehicle.wheels[1]!.grounded = true;
   return vehicle;
 }
 
@@ -63,6 +65,16 @@ test("coupled step reports non-convergence instead of hiding it", () => {
   const result = stepCoupledStaggered(bridge(), configuredVehicle(), 1);
   assert.ok(typeof result.diagnostics.nonConvergence === "boolean");
   assert.ok(result.diagnostics.iterations === 1);
+});
+
+test("fixed-step operator split performs one structure and vehicle pass", () => {
+  const structural = bridge();
+  const vehicle = configuredVehicle();
+  const result = stepCoupledFixed(structural, vehicle);
+  assert.equal(result.diagnostics.iterations, 1);
+  assert.ok(Number.isFinite(result.diagnostics.residual));
+  assert.ok(result.structural.joints.every((joint) => Number.isFinite(joint.position.x) && Number.isFinite(joint.position.y)));
+  assert.ok(result.vehicle.wheels.every((wheel) => Number.isFinite(wheel.position.x) && Number.isFinite(wheel.position.y)));
 });
 
 test("deck segments include deformed bridge endpoints", () => {

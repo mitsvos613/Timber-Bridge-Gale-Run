@@ -51,6 +51,12 @@ test("physics engine switch defaults to legacy and blocks unvalidated standalone
   assert.equal(resolvePhysicsEngine({ development: true, search: "?physics=standalone", couplingValidated: true }).active, "standalone");
 });
 
+test("Planck is dev-only and requires explicit coupling validation", () => {
+  assert.equal(resolvePhysicsEngine({ development: false, search: "?physics=planck", couplingValidated: true }).active, "legacy");
+  assert.equal(resolvePhysicsEngine({ development: true, search: "?physics=planck", couplingValidated: false }).active, "legacy");
+  assert.equal(resolvePhysicsEngine({ development: true, search: "?physics=planck", couplingValidated: true }).active, "planck");
+});
+
 test("engine switching reset is explicit in cart game contract", () => {
   const first = resolvePhysicsEngine({ development: true, search: "", couplingValidated: false });
   const second = resolvePhysicsEngine({ development: true, search: "?physics=standalone", couplingValidated: false });

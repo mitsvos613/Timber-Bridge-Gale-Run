@@ -1,7 +1,7 @@
 export const VEHICLE_FIXED_DT = 1 / 120;
 export interface VehicleVec2 { x: number; y: number }
 export interface TerrainSegment { x0: number; x1: number; y0: number; y1: number }
-export interface WheelState { id: number; position: VehicleVec2; velocity: VehicleVec2; radius: number; suspensionRest: number; compression: number; grounded: boolean }
+export interface WheelState { id: number; position: VehicleVec2; velocity: VehicleVec2; radius: number; suspensionRest: number; compression: number; grounded: boolean; mass: 0 }
 export interface ChassisState { position: VehicleVec2; velocity: VehicleVec2; angle: number; angularVelocity: number; mass: number; inertia: number }
 export interface VehicleState { chassis: ChassisState; wheels: [WheelState, WheelState]; gravity: VehicleVec2; terrain: TerrainSegment[]; throttle: number; brake: number; time: number; tick: number; seed: number }
 export interface VehicleEvent { type: "wheel-contact" | "wheel-loss" | "gap"; wheelId: number }
@@ -25,14 +25,15 @@ export function validateVehicleState(state: VehicleState): void {
     if (!Number.isFinite(value)) throw new Error("Non-finite chassis state");
   }
   for (const wheel of state.wheels) {
+    if (wheel.mass !== 0) throw new Error("Isolated vehicle wheels must be massless kinematic proxies");
     if (![wheel.position.x, wheel.position.y, wheel.velocity.x, wheel.velocity.y].every(Number.isFinite)) throw new Error("Non-finite wheel state");
   }
 }
 
 export function createFlatVehicle(): VehicleState {
   const wheels: [WheelState, WheelState] = [
-    { id: 1, position: { x: -20, y: 8 }, velocity: { x: 0, y: 0 }, radius: 7, suspensionRest: 14, compression: 0, grounded: false },
-    { id: 2, position: { x: 20, y: 8 }, velocity: { x: 0, y: 0 }, grounded: false, radius: 7, suspensionRest: 14, compression: 0 },
+    { id: 1, position: { x: -20, y: 8 }, velocity: { x: 0, y: 0 }, radius: 7, suspensionRest: 14, compression: 0, grounded: false, mass: 0 },
+    { id: 2, position: { x: 20, y: 8 }, velocity: { x: 0, y: 0 }, grounded: false, radius: 7, suspensionRest: 14, compression: 0, mass: 0 },
   ];
   return { chassis: { position: { x: 0, y: 0 }, velocity: { x: 0, y: 0 }, angle: 0, angularVelocity: 0, mass: 10, inertia: 700 }, wheels, gravity: { x: 0, y: 9.81 }, terrain: [{ x0: -1000, x1: 1000, y0: 15, y1: 15 }], throttle: 0, brake: 0, time: 0, tick: 0, seed: 12345 };
 }
@@ -53,7 +54,8 @@ export function stepVehicle(state: VehicleState, dt = VEHICLE_FIXED_DT): Vehicle
   for (let i = 0; i < next.wheels.length; i++) {
     const wheel = next.wheels[i]!;
     const anchor = localToWorld(offsets[i]!);
-    wheel.velocity.y += next.gravity.y * dt;
+    // Wheels are kinematic massless proxies (mass === 0); chassis gravity is the
+    // only gravitational mass application in this model.
     wheel.position.x += wheel.velocity.x * dt;
     wheel.position.y += wheel.velocity.y * dt;
     const dx = wheel.position.x - anchor.x;
@@ -71,16 +73,16 @@ export function stepVehicle(state: VehicleState, dt = VEHICLE_FIXED_DT): Vehicle
     const drive = (next.throttle - next.brake) * 45;
     wheel.velocity.x += drive * dt;
     const ground = groundHeight(next.terrain, wheel.position.x);
+    const wasGrounded = wheel.grounded;
     wheel.grounded = ground !== undefined && wheel.position.y + wheel.radius >= ground;
     if (wheel.grounded) {
-      const before = wheel.grounded;
       wheel.position.y = ground! - wheel.radius;
       wheel.compression = Math.max(0, wheel.suspensionRest - distance);
       if (wheel.velocity.y > 0) wheel.velocity.y = 0;
       const friction = Math.max(-35, Math.min(35, (next.throttle - next.brake) * 35 - wheel.velocity.x * 2.5));
       wheel.velocity.x += friction * dt;
       next.chassis.velocity.x += friction * dt / next.chassis.mass;
-      if (!before) events.push({ type: "wheel-contact", wheelId: wheel.id });
+      if (!wasGrounded) events.push({ type: "wheel-contact", wheelId: wheel.id });
     } else {
       events.push({ type: "wheel-loss", wheelId: wheel.id });
       if (ground === undefined) events.push({ type: "gap", wheelId: wheel.id });

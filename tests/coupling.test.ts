@@ -31,6 +31,8 @@ test("wheel loads transfer once through deck endpoint interpolation", () => {
   vehicle.chassis.position.x = 0;
   vehicle.wheels[0]!.position.x = -20;
   vehicle.wheels[1]!.position.x = 20;
+  vehicle.wheels[0]!.grounded = true;
+  vehicle.wheels[1]!.grounded = true;
   const structural = bridge();
   const loaded = transferWheelLoads(structural, vehicle);
   assert.equal(loaded.loads.length, 4);

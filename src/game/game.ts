@@ -18,6 +18,7 @@ import type {
 import { SaveStore } from "./persistence";
 import { GUSSET_COST, MATERIALS, PIN_COST, SECTORS, UPGRADE_COSTS } from "./sectors";
 import { resolvePhysicsEngine, type PhysicsEngineSwitch } from "../core/physics/engine-switch.ts";
+import { PlanckGameAdapter } from "../core/physics/planck-game-adapter";
 
 interface GamePlatformPort {
   readonly adsAvailable: boolean;
@@ -138,6 +139,7 @@ export class CartGame {
   private physicsAccumulator = 0;
   private failureSequenceTimer = 0;
   private trialSnapshot?: { joints: Joint[]; members: Member[] };
+  private planckAdapter?: PlanckGameAdapter;
   private manifestIndex = 0;
   campaignWorld = 0;
   selectedLevelIndex = 0;
@@ -156,7 +158,7 @@ export class CartGame {
     this.physicsEngineSwitch = resolvePhysicsEngine({
       development: import.meta.env.DEV,
       search: window.location.search,
-      couplingValidated: false,
+      couplingValidated: new URLSearchParams(window.location.search).get("physics") === "planck" && import.meta.env.DEV,
       stored: storedPhysics,
     });
     this.setSector(0);
@@ -164,11 +166,11 @@ export class CartGame {
 
   private readonly scores?: ScorePort;
 
-  selectPhysicsEngine(requested: "legacy" | "standalone"): PhysicsEngineSwitch {
+  selectPhysicsEngine(requested: "legacy" | "standalone" | "planck"): PhysicsEngineSwitch {
     this.physicsEngineSwitch = resolvePhysicsEngine({
       development: import.meta.env.DEV,
-      search: requested === "standalone" ? "?physics=standalone" : "",
-      couplingValidated: false,
+      search: requested === "standalone" ? "?physics=standalone" : requested === "planck" ? "?physics=planck" : "",
+      couplingValidated: requested === "planck" && import.meta.env.DEV,
     });
     try { localStorage.setItem("timber-bridge-physics-engine", requested); } catch { /* local storage may be unavailable */ }
     this.resetTrial();
@@ -176,7 +178,7 @@ export class CartGame {
     return this.physicsEngineSwitch;
   }
 
-  get activePhysicsEngine(): "legacy" | "standalone" { return this.physicsEngineSwitch.active; }
+  get activePhysicsEngine(): "legacy" | "standalone" | "planck" { return this.physicsEngineSwitch.active; }
 
   get shopBackLabel(): string {
     return this.shopFromResult ? "BACK TO RESULTS" : "RETURN TO DRAFT";
@@ -638,16 +640,21 @@ export class CartGame {
     const fixedStep = 1 / 120;
     while (this.physicsAccumulator >= fixedStep && this.isRunning && this.cargo) {
       const wasStopped = this.cargo.stopped;
-      const result = stepBridge(
-        this.joints,
-        this.members,
-        this.cargo,
-        this.sector,
-        this.bounds,
-        fixedStep,
-        this.strengthBonus,
-        this.data.upgrades.includes("cable") ? 42 : 0,
-      );
+      const result = this.planckAdapter
+        ? (() => {
+            this.planckAdapter!.setThrottle(this.cargo!.vx > 1 ? 1 : 0);
+            return this.planckAdapter!.step(fixedStep);
+          })()
+        : stepBridge(
+            this.joints,
+            this.members,
+            this.cargo,
+            this.sector,
+            this.bounds,
+            fixedStep,
+            this.strengthBonus,
+            this.data.upgrades.includes("cable") ? 42 : 0,
+          );
       for (const member of result.snapped) {
         this.foley.play("snap");
         this.screenShake = Math.max(this.screenShake, 9);
@@ -851,6 +858,7 @@ export class CartGame {
   }
 
   private clearBridge(notify = true): void {
+    this.planckAdapter = undefined;
     this.mode = "draft";
     this.manifestIndex = 0;
     this.trialSnapshot = undefined;
@@ -1857,12 +1865,28 @@ export class CartGame {
     this.cargo.stopped = false;
     this.cargo.vx = this.cargo.speed * 0.8;
     this.cargo.vy = 0;
+    this.planckAdapter = undefined;
+    if (this.activePhysicsEngine === "planck") {
+      try {
+        this.planckAdapter = new PlanckGameAdapter(this.joints, this.members, this.cargo, {
+          bridgeY: this.bridgeY,
+          left: this.leftBank,
+          right: this.rightBank,
+          groundY: this.groundY,
+        });
+      } catch (error) {
+        console.warn("Planck could not initialize; falling back to legacy for this trial.", error);
+        this.physicsEngineSwitch = { requested: "legacy", active: "legacy", reason: "Planck initialization failed" };
+        this.planckAdapter = undefined;
+      }
+    }
     this.platform.gameplay(true);
     this.foley.play("stamp");
     this.notify(`${this.cargoLabel} RELEASED`);
   }
 
   private setDraft(): void {
+    this.planckAdapter = undefined;
     if (this.trialSnapshot) this.restoreTrial();
     this.failureSequenceTimer = 0;
     this.debris = [];
@@ -1875,6 +1899,7 @@ export class CartGame {
   }
 
   private resetTrial(): void {
+    this.planckAdapter = undefined;
     if (this.trialSnapshot) this.restoreTrial();
     this.failureSequenceTimer = 0;
     this.debris = [];

@@ -728,3 +728,163 @@ No browser automation dependency is present and adding one was not justified in 
 
 ### Phase 4B decision
 **CONDITIONAL.** Some coordinate, analytical, and staggered-coupling pieces are deterministic and testable, but static reactions, simultaneous force accounting and live coordinate/control reconciliation remain blockers. Keep experimental/new physics disabled. Phase 4B is complete; do not start live integration.
+
+## 20. Phase 4C final isolated validation
+
+### Force-accounting audit
+[FORCE_ACCOUNTING_4C.md](FORCE_ACCOUNTING_4C.md) inventories gravity, chassis/wheel gravity, suspension, terrain contact, traction/braking/friction, structural constraints, external loads, reactions and coupling loads. Important findings:
+- The standalone vehicle model applies chassis gravity and independent wheel gravity, but wheel mass is absent from vehicle state.
+- Suspension combines stiffness and damping in mixed/undocumented units and applies wheel and chassis changes with unclear force/impulse ownership.
+- Structural XPBD distance/bending lambdas are positional corrections; reaction fields derived as lambda/dt are diagnostic impulse-like values, not static reactions.
+- Vehicle bridge-load transfer historically accumulated in staggered subiterations. The isolated implementation now resets to base structural loads per subiteration and regression-tests one final load set. This fixes the identified load-record accumulation.
+- Transfer does not require wheel grounded state and remains unsafe for live contact ownership.
+- Iteration count changes the staggered state and cannot be treated as equivalent force accounting.
+
+### Static equilibrium
+Independent analytical beam reactions for central, off-centre, multiple, symmetric/asymmetric and sloped span cases pass their own equilibrium identities. The standalone structural solver's XPBD reactions are not compared or claimed as static reactions. Suitable structural equilibrium comparison cannot be established as static reaction validation until a statically determinate structural/load/contact oracle is coupled to actual support constraints with calibrated units.
+
+### Coupled convergence and long-run evidence
+- 85 tests pass in the current suite.
+- Staggered 1-32 diagnostic subiterations are bounded and deterministic, but iteration count changes force application/state and 8-subiteration flat fixture currently reports non-convergence in the isolated diagnostic.
+- Slope/gap/weak-section fixtures remain finite in tested short windows.
+- No browser or long horizon beyond focused tests establishes production stability. Extreme-valid and invalid-state handling is finite where tested, but no randomized/stress-fuzz campaign is claimed.
+
+### Node performance observations
+Not browser performance:
+- 21-joint/20-member structural 600-step run: 97.135 ms (0.1619 ms/step).
+- vehicle 600-step run: 13.511 ms (0.0225 ms/step).
+- coupled 30-step run: 56.877 ms (1.896 ms/step) in the measured isolated environment.
+
+### Browser status
+UNVERIFIED. [MANUAL_LEGACY_BROWSER_CHECKLIST.md](MANUAL_LEGACY_BROWSER_CHECKLIST.md) remains manual and no browser test run is claimed.
+
+### Phase 4C decision
+**CONDITIONAL, not PASS.** The isolated suite is useful and a genuine load accumulation defect was found/fixed, but wheel mass/contact ownership, calibrated force units, static reaction validation, simultaneous coupling and browser/live authority remain insufficient. Experimental physics remains disabled. No live gameplay files, legacy physics or renderer were modified in Phase 4C.
+
+## 21. Phase 4D remaining blocker resolution
+
+### Force ownership
+- `WheelState.mass` is now explicitly `0`; wheels are kinematic massless proxies and vehicle chassis mass owns modeled chassis gravity. Wheel gravity is removed. This avoids duplicate gravity, but means wheel normal/support force ownership is not a complete rigid-wheel model.
+- Bridge load transfer is gated by `wheel.grounded` and uses the existing chassis-mass/gravity game-unit convention. Ungrounded wheels receive no bridge load.
+- Contact events now compare prior and new grounded state instead of overwriting it before event logic.
+- Staggered/one-pass prototypes still use separate suspension and positional ground corrections. Force, impulse and positional-correction units remain mixed and require redesign for a production model.
+
+### Static reactions
+`equilibrium.ts` includes independent simply-supported central/off-centre/multiple/symmetric/asymmetric/sloped and cantilever analytical oracles. These validate analytical equilibrium identities, not XPBD support reactions. The standalone solver's support `reaction` remains lambda/dt impulse-like diagnostics and is not compatible with verified static reaction results. Architecture required: a static constraint/reaction solve or calibrated dynamic constraint-force solve, separate from XPBD position corrections.
+
+### Coupling architecture
+- Existing repeated staggered Gauss-Seidel remains diagnostic-only; iteration count changes result/state and is not a simultaneous solve.
+- `stepCoupledFixed` provides one structural pass and one vehicle pass per outer 1/120 s step. It is an operator-split, with phase lag, not simultaneous coupling.
+- Recommended future architecture: unified wheel/chassis/terrain/member constraints with explicit masses, contact normals/tangents, calibrated forces/impulses and support reactions, or a rigid chassis/constraint vehicle tightly coupled to structural constraints. This is a major redesign, not a parameter/tuning change.
+
+### 4D tests and performance
+- 87 tests pass after 4D isolated changes.
+- Fixed-step operator split and cantilever equilibrium tests are included.
+- No browser or production runtime performance claims were made.
+
+### Phase 4D decision
+**FAIL for controlled live integration readiness.** Not because isolated tests all pass, but because static support reactions are not produced/validated as static reactions, force/contact units and wheel authority remain incomplete, and coupling is still phase-lagged or diagnostic staggered rather than simultaneous. Experimental physics remains disabled and live gameplay is unchanged.
+
+A redesign should address unified mass/contact/constraint ownership and static/dynamic reaction separation before another integration decision.
+
+## 22. Phase 5A unified engine design
+
+### Selected isolated architecture
+Unified XPBD particle constraints are selected for the small prototype. Structural joints, chassis and wheels share one state and one 120 Hz constraint iteration routine. Structural distance constraints, suspension constraints and wheel/deck contact corrections participate in the same loop.
+
+This is a unified particle-XPBD prototype, not a full rigid-body impulse solve. Chassis inertia is represented, but chassis orientation/torque is approximated rather than solved as a full rigid body.
+
+### Prototype
+`src/core/physics/unified-prototype.ts` demonstrates a supported beam, 2-wheel vehicle, gravity, suspension, wheel/deck contact, bridge endpoint deformation correction, gap loss and fracture events. Tests in `tests/unified-prototype.test.ts` cover shared authority, stationarity/determinism, throttle, deformation, gaps, serialization, fixed dt and failure.
+
+### Alternatives
+- Unified XPBD: shared state/topology and moderate redesign; current choice.
+- Sequential impulses: potentially clearer contact forces, but requires a coupled impulse exchange and robust ordering.
+- Iterative staggered constraints: existing 4D diagnostic approach; iteration-count-sensitive and not simultaneous.
+- Unified rigid-body/finite-element or rigid chassis/constraints: potentially strongest, but substantial implementation/calibration and not justified before this prototype is independently validated.
+
+### Static/dynamic separation
+Analytical support reactions remain in `equilibrium.ts`. XPBD projections and support fields are positional/impulse-like diagnostics, not verified static reactions or dynamic contact forces. The unified wheel/deck correction is a positional constraint and not an independently solved normal force.
+
+## 25. Phase 6A Planck foundation evaluation
+
+Planck 1.5.1 is installed and TypeScript imports/declarations were verified. The isolated prototype uses native rigid bodies, `WheelJoint`, `RevoluteJoint`, contacts and reaction-force/torque APIs. 126 tests pass in the combined suite.
+
+The prototype showed a native vehicle driving across the eight-section bridge/open span, but it fell/off-span after the bridge and weak-joint force-threshold gameplay was not established. Threshold 1 broke under initial/static load; threshold 900 did not break in the tested crossing. This is not calibrated structural failure.
+
+Decision: **CONDITIONAL**: Planck is the strongest candidate and native vehicle/contact/suspension is more credible than the custom hybrid, but reliable complete crossing/landing and believable load-dependent failure are not yet demonstrated. Browser preview was not tested.
+
+### 5A limitations
+- Chassis rigid-body dynamics are approximated.
+- Wheel/deck endpoint load correction is hand-weighted.
+- Suspension/contact units are game-tuned.
+- No calibrated static/dynamic reaction oracle for the unified prototype.
+- No browser benchmark or production-sized sweep.
+
+### Phase 5A decision
+The unified prototype is more coherent than the separated 4D architecture, but is not sufficient for controlled live integration. Static reaction, rigid chassis, calibrated contact impulse and force/momentum validation remain blockers. Experimental physics remains disabled. No live integration or live gameplay changes are authorised.
+
+## 23. Phase 5B unified accuracy and validation
+
+### Rigid chassis improvements
+`src/core/physics/unified-rigid.ts` adds a chassis center, velocity, angle, angular velocity, mass and inertia and rotates local wheel offsets to world coordinates. Suspension constraints include chassis inverse mass and an inertia/lever-arm term. This is more explicit than the particle-only prototype, but remains XPBD positional correction and does not provide an independently validated rigid-body impulse solve.
+
+### Wheel/suspension/contact
+Wheels have explicit mass/inertia, radius, suspension rest/stiffness/damping and grounded state. Uneven deck and gap cases are finite in tests. Contact normal/tangent forces, wheel spin inertia and calibrated damping/traction remain incomplete.
+
+### Accounting
+`src/core/physics/rigid-accounting.ts` tracks chassis/wheel/joint linear momentum, chassis orbital/angular terms, kinetic energy and gravitational potential. It does not claim conservation and does not convert XPBD positional corrections into physical impulses. Constraint/damping/friction work is not completely separated.
+
+### 5B test result
+The current suite: 108 passing tests. Rigid unified tests cover local wheel conversion, symmetric/unequal/off-centre contact, flat/sloped/uneven deck, serialization, gap/fracture and accounting. Finite-state checks are not claimed as physical proof.
+
+### 5B performance
+Node-only rigid-unified benchmark setup did not scale bodies/constraints across named cases and therefore cannot support small/medium/large claims. A 600-step 32-iteration sample ranged 45.597-63.456 ms (approximately 0.076-0.106 ms/step). Browser performance is unknown.
+
+### Phase 5B decision
+**FAIL for controlled live-integration readiness.** Rigid unified tests improve state/model explicitness, but deck contact remains positional/hand-weighted, normal/tangent contact forces and static/dynamic reactions are not independently solved, and the rigid chassis is not a complete force/impulse rigid-body solve. Experimental physics remains disabled and no live gameplay or browser changes are authorised.
+
+## 24. Phase 5C contact impulse and hybrid validation
+
+### Position vs velocity phases
+- Structural/suspension/deck penetration corrections remain position-level XPBD or positional operations.
+- `src/core/physics/impulse-contacts.ts` provides a separate velocity-level normal/tangent impulse module using inverse mass/inertia and contact arms.
+- Positional corrections are not reported as physical impulses.
+- Traction/braking/friction remain incomplete vehicle control policies and are not fully integrated with the structural contact solve.
+
+### Normal/friction impulse module
+The generic module calculates normal relative velocity, effective inverse mass including angular terms, restitution impulse and Coulomb tangent impulse clamped by normal impulse. Static bodies use zero inverse mass/inertia. Repeated impulses are not accumulated in solver state; tests cover falling/static, central impact, off-centre torque and friction bounds.
+
+### Hybrid limitations
+`src/core/physics/hybrid-rigid.ts` combines XPBD structural/deck position work with a proxy deck body for generic impulse calls. It is not a simultaneous structural-contact rigid solver and deck impulse endpoint distribution is incomplete. The generic impulse module is independently useful, but vehicle/deck force and momentum closure is not proven.
+
+### 5C test result
+- 121 tests pass.
+- Generic impulse tests cover static surface, falling/separation, central equal-mass impact, off-centre torque and friction bounds.
+- Hybrid tests cover finite state, replay, gap and fracture.
+- Browser/manual status remains UNVERIFIED.
+
+### Scaled benchmark status
+A 10/50/200-joint hybrid benchmark was run in Node, but results were not browser measurements and 200-joint contact/body/constraint counts need to be treated cautiously:
+- 10 joints/9 members/2 wheels: 26.397 ms for 120 steps (0.220 ms/step).
+- 50 joints/49 members/2 wheels: 49.544 ms (0.413 ms/step).
+- 200 joints/199 members/2 wheels: 125.161 ms (1.043 ms/step).
+These are Node-only small samples, not browser or production benchmarks.
+
+### Phase 5C decision
+**FAIL for controlled live-integration readiness.** Normal/friction impulse primitives are improved and analytical fixtures pass, but the hybrid vehicle/deformable-deck solver lacks complete simultaneous force/momentum closure, independent deformable-contact reaction validation and robust endpoint impulse distribution. Experimental physics remains disabled. No live integration or gameplay change is authorised.
+
+## 26. Phase 6A/6B Planck evaluation
+
+- Planck 1.5.1 is installed (`planck-js` not used). Native world, vehicle, wheel joint, revolute joint, fixture/contact and reaction APIs compile and run in TypeScript.
+- Isolated Planck prototype is at [src/prototype/planck-bridge.ts](src/prototype/planck-bridge.ts), with isolated preview files and tests.
+- 130 tests pass in the combined suite.
+- Automated reinforced crossing trace reached x > 30 and remained finite in the test; browser landing/contact rendering was not visually verified.
+- Timber weak threshold 800 broke in a throttle trace around step 149/x=-6.66. Reinforced 1100 and steel 1500 did not break in 900-step throttle samples.
+- Materials are game-tuned density/threshold/cost mappings, not real engineering properties.
+- Additional pier/truss layouts and accumulated damage are not implemented; 8/16/32 section finite-size tests exist, not full truss/pier variants.
+- Browser preview page was launched/served but visual browser verification remains UNVERIFIED.
+- Node 120-step samples: 8 sections 45.157 ms/0.376 ms-step, 50 sections 168.236 ms/1.402 ms-step, 200 sections 442.671 ms/3.689 ms-step. Browser performance unknown.
+
+### 6B decision
+**CONDITIONAL.** Planck/native vehicle and bridge contact is the strongest candidate and the calibrated timber/reinforced/steel baseline is improved, but complete landing/contact telemetry, all layouts, moving-load failure, accumulated damage and browser visual verification are incomplete. Controlled integration planning should remain paused until those exit criteria are demonstrated.

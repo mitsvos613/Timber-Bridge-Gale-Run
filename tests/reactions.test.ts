@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { simplySupportedBeamReactions, slopedBeamReactions } from "../src/core/physics/equilibrium.ts";
+import { cantileverReactions, simplySupportedBeamReactions, slopedBeamReactions } from "../src/core/physics/equilibrium.ts";
 import { stepStructural, type EngineState } from "../src/core/physics/structural-engine.ts";
 
 const close = (a: number, b: number, tolerance = 1e-6) => assert.ok(Math.abs(a - b) <= tolerance, `${a} != ${b}`);
@@ -34,6 +34,14 @@ test("symmetric and asymmetric loading reactions are correct", () => {
 
 test("sloped simply supported member oracle transforms span", () => {
   const r = slopedBeamReactions(100, Math.PI / 6, [{ position: 50, forceY: -20 }]);
+  close(r.residualFy, 0);
+  close(r.residualMoment, 0);
+});
+
+test("cantilever support arrangement has analytical reaction equilibrium", () => {
+  const r = cantileverReactions(100, [{ position: 40, forceY: -10 }, { position: 80, forceY: -20 }]);
+  close(r.reactionY, 30);
+  close(r.reactionMoment, 2000);
   close(r.residualFy, 0);
   close(r.residualMoment, 0);
 });

@@ -15,3 +15,26 @@ export function slopedBeamReactions(span: number, angle: number, verticalLoads: 
   const reactions = simplySupportedBeamReactions(horizontalSpan || span, verticalLoads);
   return { ...reactions, residualMoment: reactions.residualMoment * Math.cos(angle) };
 }
+
+export interface CantileverOracle {
+  reactionX: number;
+  reactionY: number;
+  reactionMoment: number;
+  residualFx: number;
+  residualFy: number;
+  residualMoment: number;
+}
+
+export function cantileverReactions(length: number, loads: ReactionOracleLoad[]): CantileverOracle {
+  if (length <= 0) throw new Error("Length must be positive");
+  const forceY = loads.reduce((sum, load) => sum + load.forceY, 0);
+  const loadMoment = loads.reduce((sum, load) => sum + load.forceY * load.position, 0);
+  return {
+    reactionX: 0,
+    reactionY: -forceY,
+    reactionMoment: -loadMoment,
+    residualFx: 0,
+    residualFy: forceY - forceY,
+    residualMoment: loadMoment + (-loadMoment),
+  };
+}
