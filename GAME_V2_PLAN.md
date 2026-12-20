@@ -4,7 +4,7 @@
 
 This is a preparation document based on repository inspection. It does not claim to fix any existing behavior. No runtime behavior or existing source files have been changed.
 
-Baseline: `npm run build` succeeds (`tsc --noEmit` and Vite build). The repository has no test/spec files and no test runner in `package.json`. The working tree already has an unrelated `package-lock.json` change; it was not modified for this audit.
+Baseline: `npm run build` succeeds (`tsc --noEmit` and Vite build). Phase 1 adds dependency-free headless Node TypeScript tests; no browser/Canvas dependency is required. The working tree already has an unrelated `package-lock.json` change; it was not modified for this audit.
 
 ## 1. Existing architecture
 
@@ -74,7 +74,7 @@ The following are code findings and plausible failure mechanisms, not validated 
 
 ### Physics and unexpected collapse
 - `stepBridge` combines multiple responsibilities and has implicit units and ad hoc constants. One particle can be affected by axial, damping, gravity, cargo, gust, deck bending, bounds, and fracture rules without a clear solver contract.
-- Member force application in `physics.ts` appears reversed: for positive axial extension, force is applied to endpoint `a` in `+normal` and endpoint `b` in `-normal`; for an expected tension pair, endpoint `a` should normally be pulled toward `b` (negative normal) and `b` toward `a` (positive normal). This is a high-priority suspect and should be proven by a fixed-anchor/tension fixture.
+- **Phase 1 correction:** the sign concern is not reproduced for simple horizontal tension/compression fixtures. For `n` from endpoint `a` to `b`, positive extension applies `+n` to `a` and `-n` to `b`, and negative compression/shortening applies `-n` to `a` and `+n` to `b`. This is the conventional tension pull-together/compression push-apart result for both endpoints. The audit's earlier description of force directions should therefore not be treated as established. It remains necessary to characterize angled members, combined external loads, damping, and equilibrium because the same sign convention must be proven across the full solver.
 - Stress and damage use mixed units/rules; capacities are compared against spring force plus bending demand, and there is no documented force/buckling model.
 - Fixed joints have no velocity integration or reaction-force accounting. Structural fixedness is enforced by skipping integration rather than by a constraint solver.
 - Deck bending support calculation is based on structural connectivity and deck endpoints, with support propagation and support-span lookup. It can be sensitive to joint/member topology and deck segmentation.
@@ -289,3 +289,32 @@ Avoid a big-bang rewrite: preserve static assets/build/export and release legacy
 **Do not retain the current bridge/vehicle physics core unchanged. Refactor the surrounding project and replace individual subsystems, starting with structural/vehicle physics, construction state, and `CartGame` orchestration.**
 
 Keep the build/export shell, audio, and useful data/assets. The primary concern is not that the entire project should be discarded, but that the current custom solver is sufficiently coupled and currently suspect as a force/constraint model that repairing isolated symptoms is unlikely to yield stable V2 behavior. Choose a narrow replacement architecture and prove it with fixed-anchor, force, joint, wheel-contact, and crossing fixtures before broad UI migration.
+
+## 12. Phase 1 implementation status
+
+### Implemented
+- Added `npm test` using Node 24 built-in TypeScript stripping and `node:test`; no DOM or Canvas is required.
+- Added headless fixtures in `tests/physics.characterisation.test.ts` for: two fixed anchors; horizontal tension; horizontal compression; a simple supported deck under cargo load; flat deck wheel travel; sloped deck wheel travel; gap fall; and failure-limit damage/snap.
+- Added initial physics-boundary interfaces and fixed timestep constants in `src/core/physics/interfaces.ts`. These separate structural, vehicle, collision, construction, and session contracts in principle; they do not yet implement or replace the runtime physics.
+- Made the existing physics-to-sector/model import edges explicit (`.ts`) for Node ESM compatibility; Vite/build compatibility was verified.
+- No current runtime system or visual behavior was replaced.
+
+### Characterisation result
+- `npm test`: 8 tests pass.
+- `npm run build`: passes.
+- The fixed-anchor fixture leaves fixed anchors unchanged and all fixture state finite.
+- Horizontal tension fixtures produce endpoint motion toward the anchor; horizontal compression fixtures push the free endpoint away.
+- Flat and sloped wheel fixtures remain finite and advance cargo position; the gap fixture reports `fell`/stopped.
+- A high-load road member accumulates damage and can snap in the fixture.
+- These tests characterize the current implementation. They do not establish that it is globally correct, stable, or suitable for replacement parity.
+
+### Existing problems exposed or left unresolved
+- The code's vehicle/contact/structural concerns remain; passing fixtures do not validate the coupled full solver.
+- The existing `stepBridge` still mixes structural integration, cargo/contact handling, failure, and completion and depends on mutable in-place state.
+- Fixed anchors are enforced by integration exclusion, not constraints/reactions.
+- Gap detection, flat/sloped wheel travel, and full bridge load should be expanded beyond smoke fixtures, including wheel contact across segment boundaries and terminal-state assertions.
+- Force direction is not globally disproved or proved by only horizontal fixtures; angled equilibrium, tension/compression sign, damping, and multiple external loads need fixtures.
+- Failure test assertions should become stronger (exact snap and final state) before replacement work.
+
+### Phase 1 boundary
+Phase 1 stops here. The next phase should begin with characterization coverage and solver-contract work, not replacement implementation: agree the state/step API, add multi-anchor and angled equilibrium fixtures, isolate vehicle/contact, and establish golden traces/failure thresholds. The replacement physics engine is intentionally not implemented.

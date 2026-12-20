@@ -1,5 +1,5 @@
-import type { CartKind, Joint, Member, Point, Sector } from "./model";
-import { MATERIALS } from "./sectors";
+import type { CartKind, Joint, Member, Point, Sector } from "./model.ts";
+import { MATERIALS } from "./sectors.ts";
 
 export interface Cargo {
   x: number;

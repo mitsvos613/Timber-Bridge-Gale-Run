@@ -1,4 +1,4 @@
-import type { MaterialKind, Sector } from "./model";
+import type { MaterialKind, Sector } from "./model.ts";
 
 export const SECTORS: Sector[] = [
   { name: "First Span", subtitle: "Two banks. One honest plank.", world: "Green Valley", difficulty: 1, mechanic: "Basic deck", budget: 420, par: 260, cart: "cart", load: 1, reward: 18, span: 300, terrain: "slate" },
